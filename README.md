@@ -36,7 +36,7 @@
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/StegXtract.git
+git clone https://github.com/ShubhamShinde148/StegXtract.git
 cd StegXtract
 
 # Install Python requirements
