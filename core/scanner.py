@@ -40,6 +40,13 @@ try:
 except ImportError:
     _HAS_AUDIO = False
 
+# Video analyzer — optional import
+try:
+    from .video_analyzer import VideoAnalyzer
+    _HAS_VIDEO = True
+except ImportError:
+    _HAS_VIDEO = False
+
 from utils.colors import (
     banner, success, error, info, warning,
     section_header, finding, progress,
@@ -133,10 +140,19 @@ class StegXtractScanner:
         audio_exts = {'.wav', '.mp3', '.flac', '.ogg', '.aiff', '.aac', '.wma', '.m4a'}
         if ext in audio_exts:
             return True
-        # Also check magic bytes
         fa_res = self.results.get("file_analysis", {})
         desc = fa_res.get("magic_bytes", {}).get("detected_type", "").lower()
         return any(fmt in desc for fmt in ("wav", "audio", "mp3", "flac", "ogg", "aiff"))
+
+    def _is_video_file(self) -> bool:
+        """Check if the target file is a video file."""
+        ext = os.path.splitext(self.filepath)[1].lower()
+        video_exts = {'.gif', '.mp4', '.avi', '.mkv', '.webm', '.mov', '.flv'}
+        if ext in video_exts:
+            return True
+        fa_res = self.results.get("file_analysis", {})
+        desc = fa_res.get("magic_bytes", {}).get("detected_type", "").lower()
+        return any(fmt in desc for fmt in ("mp4", "avi", "mkv", "webm", "mov", "video"))
 
     def increment_findings(self, severity: str) -> None:
         """Increment the finding counter for a severity level."""
@@ -170,12 +186,16 @@ class StegXtractScanner:
         skip_external = self.no_external
         is_audio = self._is_audio_file()
 
+        is_video = self._is_video_file()
+
         if skip_visual:
             steps_total -= 1
         if skip_external:
             steps_total -= 1
         if is_audio and _HAS_AUDIO:
             steps_total += 1  # Add audio step
+        if is_video and _HAS_VIDEO:
+            steps_total += 1  # Add video step
 
         curr_step = 1
 
@@ -616,6 +636,42 @@ class StegXtractScanner:
             except Exception as e:
                 self.results["audio_analysis"] = {"error": str(e)}
                 error(f"Audio analysis failed: {str(e)}")
+            curr_step += 1
+
+        # ============================================================== #
+        #  Step 13: Video Frame Analysis (if video file)                  #
+        # ============================================================== #
+        if is_video and _HAS_VIDEO:
+            progress(curr_step, steps_total, "Running Video Frame Steganography Analysis...")
+            try:
+                video = VideoAnalyzer(self.filepath, self.output_dir)
+                self.results["video_analysis"] = video.analyze()
+
+                video_res = self.results["video_analysis"]
+                n_frames = video_res.get("frames_extracted", 0)
+                if n_frames > 0:
+                    self.increment_findings("info")
+                    finding("info", "Video Frames Extracted",
+                        f"{n_frames} frame(s) extracted and analyzed")
+                # Flags
+                for f in video_res.get("flags_found", []):
+                    self.increment_findings("critical")
+                    finding("critical", "CTF Flag Found in Video", f)
+                # Inter-frame stego
+                inter = video_res.get("inter_frame_stego", {})
+                if isinstance(inter, dict) and inter.get("suspicious"):
+                    self.increment_findings("high")
+                    finding("high", "Inter-Frame Stego Detected",
+                        inter.get("technique", "Unknown technique"))
+                # Frame LSB
+                for lsb_f in video_res.get("lsb_frame_analysis", []):
+                    if isinstance(lsb_f, dict) and lsb_f.get("readable_text"):
+                        self.increment_findings("high")
+                        finding("high", f"Frame {lsb_f.get('frame_index', '?')} LSB Payload",
+                            lsb_f["readable_text"][:80])
+            except Exception as e:
+                self.results["video_analysis"] = {"error": str(e)}
+                error(f"Video analysis failed: {str(e)}")
             curr_step += 1
 
         # ============================================================== #

@@ -103,6 +103,7 @@ class MarkdownReportGenerator:
             "Strings & Flags", "Hex & Trailer Analysis", "Format-Specific Analysis",
             "LSB Analysis", "Statistical Pixel Analysis", "Visual Analysis",
             "Embedded Files", "Encoding Detection", "External Tools", "Audio Analysis",
+            "Video Analysis",
         ]
         for i, section in enumerate(toc, 1):
             anchor = section.lower().replace(" ", "-").replace("&", "").replace("--", "-")
@@ -526,6 +527,60 @@ class MarkdownReportGenerator:
             md.append(f"Audio analysis error: {audio['error']}")
         else:
             md.append("No audio file detected or audio analysis was not applicable.")
+
+        # ── 14. Video Analysis ────────────────────────────────────────
+        video = self.results.get("video_analysis", {})
+        md.append("\n---\n## 🎬 Video Analysis\n")
+        if isinstance(video, dict) and not video.get("error") and video.get("frames_extracted", 0) > 0:
+            v_info = video.get("video_info", {})
+            if v_info:
+                md.append("| Property | Value |")
+                md.append("| --- | --- |")
+                md.append(f"| **Format** | {v_info.get('format', 'N/A')} |")
+                md.append(f"| **Frames Extracted** | {video.get('frames_extracted', 0)} |")
+                if 'width' in v_info:
+                    md.append(f"| **Dimensions** | {v_info.get('width', '?')}x{v_info.get('height', '?')} |")
+                if 'frame_count' in v_info:
+                    md.append(f"| **Total Frames** | {v_info.get('frame_count', 'N/A')} |")
+
+            # Frame differences
+            diffs = video.get("frame_differences", [])
+            suspicious_diffs = [d for d in diffs if isinstance(d, dict) and d.get("suspicious_lsb")]
+            if suspicious_diffs:
+                md.append("\n### ⚠️ Suspicious Frame Transitions\n")
+                md.append("| Frames | LSB-Only Changes | Change Ratio |")
+                md.append("| --- | --- | --- |")
+                for d in suspicious_diffs[:10]:
+                    md.append(f"| {d.get('frames', '?')} | {d.get('lsb_only_changes', 0):,} | {d.get('change_ratio', 0):.4f} |")
+
+            # Inter-frame stego
+            inter = video.get("inter_frame_stego", {})
+            if isinstance(inter, dict) and inter.get("suspicious"):
+                md.append(f"\n### 🔴 Inter-Frame Steganography Detected\n")
+                md.append(f"**Technique**: {inter.get('technique', 'Unknown')}\n")
+                md.append(f"{inter.get('details', '')}")
+
+            # Frame LSB
+            lsb_results = video.get("lsb_frame_analysis", [])
+            payloads = [r for r in lsb_results if isinstance(r, dict) and r.get("readable_text")]
+            if payloads:
+                md.append("\n### 🔑 Frame LSB Payloads\n")
+                for p in payloads[:5]:
+                    md.append(f"- **Frame {p.get('frame_index', '?')}**: `{p['readable_text'][:100]}`")
+
+            # Flags
+            video_flags = video.get("flags_found", [])
+            if video_flags:
+                md.append("\n### 🚩 Flags Found in Video\n")
+                for vf in video_flags:
+                    md.append(f"- 🔴 `{vf}`")
+
+            verdict = video.get("overall_verdict", "CLEAN")
+            md.append(f"\n**Video Verdict**: {verdict}")
+        elif isinstance(video, dict) and video.get("error"):
+            md.append(f"Video analysis error: {video['error']}")
+        else:
+            md.append("No video file detected or video analysis was not applicable.")
 
         # ── Footer ────────────────────────────────────────────────────
         md.append("\n---\n")

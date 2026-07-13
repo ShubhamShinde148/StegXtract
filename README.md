@@ -19,13 +19,13 @@
 
 **StegXtract** is a professional-grade, all-in-one steganography forensics toolkit designed for **CTF competitions** and **digital forensics investigations**. It performs an exhaustive A-to-Z analysis of **image and audio files** to detect, extract, and report any hidden data — no matter how advanced the technique.
 
-Drop in an image or audio file. Get a full forensic report. That's it.
+Drop in an image, audio, or video file. Get a full forensic report. That's it.
 
-> **12,000+ lines of Python** | **60+ analysis techniques** | **Image + Audio** | **13-section reports**
+> **14,000+ lines of Python** | **70+ analysis techniques** | **Image + Audio + Video** | **14-section reports** | **Web UI**
 
 ---
 
-## ⚡ Feature Matrix (60+ Techniques)
+## ⚡ Feature Matrix (70+ Techniques)
 
 ### 🔬 File-Level Analysis
 | Feature | Description |
@@ -116,7 +116,7 @@ Drop in an image or audio file. Get a full forensic report. That's it.
 ### 📄 Report Generation
 | Feature | Details |
 |---------|---------|
-| Markdown Report | 13-section professional report with TOC, severity coding, embedded image references |
+| Markdown Report | 14-section professional report with TOC, severity coding, embedded image references |
 | PDF Report | Cover page, branded headers/footers, color-coded tables, embedded visual analysis images |
 | Visual Analysis | 40+ generated images (bit planes, channel separations, edge detection, enhanced LSB) |
 
@@ -131,6 +131,26 @@ Drop in an image or audio file. Get a full forensic report. That's it.
 | Audio Metadata | RIFF INFO chunks (WAV), ID3v1 tags (MP3) |
 | Audio Strings/Flags | CTF flag pattern search in raw audio bytes |
 | Format Support | WAV, MP3, FLAC, OGG (with ffmpeg auto-conversion) |
+
+### 🎬 Video Frame Steganography (NEW!)
+| Feature | Description |
+|---------|-------------|
+| Frame Extraction | GIF (Pillow native) + MP4/AVI/MKV/WebM (via ffmpeg) |
+| Per-Frame LSB Analysis | LSB extraction on each extracted frame |
+| Frame Differencing | Pixel-level difference between consecutive frames |
+| Inter-Frame Stego Detection | Detects LSB-only changes across frame transitions |
+| Duplicate Frame Detection | Flags suspicious frame ordering patterns |
+| Video Metadata | RIFF, MP4 atoms, ffprobe integration |
+| Video Strings/Flags | CTF flag pattern search in raw bytes |
+
+### 🌐 Web UI (NEW!)
+| Feature | Description |
+|---------|-------------|
+| Drag & Drop Upload | Dark-themed premium web interface |
+| Real-Time Progress | Animated progress bar during scan |
+| Severity Dashboard | Color-coded findings grid |
+| Report Preview | Inline markdown report viewing |
+| Report Download | One-click PDF/MD download |
 
 ---
 
@@ -190,6 +210,19 @@ python stegxtract.py challenge.png --quick
 ```bash
 python stegxtract.py secret.wav                      # Full audio stego analysis
 python stegxtract.py message.mp3 --no-external       # Audio + skip external tools
+```
+
+### Video Frame Analysis
+```bash
+python stegxtract.py animation.gif                   # GIF frame extraction + stego
+python stegxtract.py challenge.mp4                   # Video frame analysis (needs ffmpeg)
+```
+
+### Web UI (Browser-Based)
+```bash
+pip install flask
+python web_ui.py                                     # Open http://localhost:5000
+python web_ui.py --port 8080                         # Custom port
 ```
 
 ### With Custom Wordlist
