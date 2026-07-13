@@ -1,35 +1,153 @@
 """
-PDF Report Generator for StegXtract.
-Compiles analysis results into a clean, printable PDF report using fpdf2.
+StegXtract v2.0 — Professional PDF Report Generator
+=====================================================
+
+Generates a premium PDF forensic report with:
+- Cover page with branding
+- Executive summary with threat verdict
+- Color-coded severity throughout
+- All 12 analysis sections matching the MD report
+- Embedded visual analysis images
+- Professional table formatting
+- Page headers/footers with page numbers
 """
 
 import os
 import datetime
-from fpdf import FPDF
-from typing import Dict, Any
+import logging
+from typing import Any, Dict, List, Optional
+
+try:
+    from fpdf import FPDF
+except ImportError:
+    FPDF = None  # Handled at generate() time
+
+logger = logging.getLogger("stegxtract.pdf_report")
+
+
+# ====================================================================== #
+#  Custom FPDF class with header/footer                                  #
+# ====================================================================== #
 
 class StegXtractPDF(FPDF):
-    """Custom FPDF layout for StegXtract reports."""
+    """Custom FPDF subclass with StegXtract branding."""
 
     def header(self):
-        # Top banner decoration
-        self.set_fill_color(30, 41, 59) # Slate 800
-        self.rect(0, 0, 210, 15, 'F')
-        
+        self.set_fill_color(15, 23, 42)      # Slate-900
+        self.rect(0, 0, 210, 14, "F")
         self.set_text_color(255, 255, 255)
-        self.set_font('Helvetica', 'B', 10)
-        self.cell(0, -6, 'STEGXTRACE FORENSICS REPORT', 0, 0, 'L')
-        self.cell(0, -6, f'DATE: {datetime.date.today().isoformat()}', 0, 1, 'R')
-        self.ln(10)
+        self.set_font("Helvetica", "B", 9)
+        self.set_y(3)
+        self.cell(0, 8, "STEGXTRACT v2.0  |  FORENSIC ANALYSIS REPORT", 0, 0, "L")
+        self.cell(0, 8, datetime.date.today().isoformat(), 0, 1, "R")
+        self.ln(6)
 
     def footer(self):
-        self.set_y(-15)
-        self.set_text_color(100, 116, 139) # Slate 500
-        self.set_font('Helvetica', 'I', 8)
-        self.cell(0, 10, f'Page {self.page_no()}/{{nb}}  -  StegXtract Steganography Forensics Toolkit', 0, 0, 'C')
+        self.set_y(-12)
+        self.set_text_color(120, 120, 120)
+        self.set_font("Helvetica", "I", 7)
+        self.cell(
+            0, 8,
+            f"Page {self.page_no()}/{{nb}}  -  StegXtract - Ultimate Steganography CTF Forensics Toolkit",
+            0, 0, "C",
+        )
+
+    # ----- helpers --------------------------------------------------------
+
+    def section_title(self, num: int, title: str) -> None:
+        """Print a numbered section heading."""
+        self.set_font("Helvetica", "B", 13)
+        self.set_text_color(15, 23, 42)
+        self.cell(0, 10, _safe_str(f"{num}. {title}"), ln=1)
+        # Underline
+        self.set_draw_color(59, 130, 246)
+        self.line(10, self.get_y(), 200, self.get_y())
+        self.ln(3)
+
+    def kv_row(self, key: str, value: str, key_w: int = 50) -> None:
+        """Print a bordered key-value row."""
+        try:
+            self.set_font("Helvetica", "B", 9)
+            self.cell(key_w, 7, _safe_str(key), 1)
+            self.set_font("Helvetica", "", 9)
+            self.cell(0, 7, _safe_str(value)[:100], 1, 1)
+        except Exception:
+            self.ln(7)
+
+    def table_header(self, cols: List[tuple]) -> None:
+        """Draw a table header row.  cols = [(label, width), ...]."""
+        self.set_font("Helvetica", "B", 8)
+        self.set_fill_color(241, 245, 249)
+        for label, w in cols:
+            self.cell(w, 7, label, 1, 0, "C", True)
+        self.ln()
+
+    def table_row(self, values: List[str], widths: List[int]) -> None:
+        """Draw one data row."""
+        try:
+            self.set_font("Helvetica", "", 8)
+            for val, w in zip(values, widths):
+                self.cell(w, 6, _safe_str(val)[:50], 1)
+            self.ln()
+        except Exception:
+            self.ln(6)
+
+    def finding_line(self, severity: str, text: str) -> None:
+        """Print a colored finding bullet. Skips on rendering errors."""
+        colors = {
+            "critical": (220, 38, 38),
+            "high": (234, 88, 12),
+            "medium": (202, 138, 4),
+            "low": (37, 99, 235),
+            "info": (100, 116, 139),
+        }
+        try:
+            r, g, b = colors.get(severity.lower(), (0, 0, 0))
+            self.set_text_color(r, g, b)
+            self.set_font("Helvetica", "B", 9)
+            self.cell(25, 6, f"  [{severity.upper()}]")
+            self.set_text_color(30, 30, 30)
+            self.set_font("Helvetica", "", 9)
+            self.multi_cell(0, 6, _safe_str(text)[:120])
+        except Exception:
+            self.set_text_color(30, 30, 30)
+            self.ln(6)
+
+
+# ====================================================================== #
+#  Utility                                                                #
+# ====================================================================== #
+
+def _safe_str(val: Any) -> str:
+    """Ensure a printable string; replace chars that fpdf2 can't handle."""
+    if val is None:
+        return "N/A"
+    s = str(val)
+    # Strip control characters (except newline/tab for multi_cell)
+    s = "".join(c if (c in "\n\t" or (ord(c) >= 32 and ord(c) != 127)) else "?" for c in s)
+    # fpdf uses latin-1 internally; replace non-latin chars
+    s = s.encode("latin-1", errors="replace").decode("latin-1")
+    # Replace em-dash, bullet, etc with ASCII
+    s = s.replace("\u2014", "-").replace("\u2022", "-").replace("\u2013", "-")
+    return s if s else "N/A"
+
+
+def _g(d: Any, *keys, default=None):
+    """Nested dict safe access."""
+    for k in keys:
+        if isinstance(d, dict):
+            d = d.get(k, default)
+        else:
+            return default
+    return d
+
+
+# ====================================================================== #
+#  Report Generator                                                       #
+# ====================================================================== #
 
 class PDFReportGenerator:
-    """Orchestrates PDF building from scan results dict."""
+    """Builds a professional PDF forensic report from StegXtract scan results."""
 
     def __init__(self, scan_results: Dict[str, Any], image_path: str, output_dir: str = "output"):
         self.results = scan_results
@@ -37,239 +155,369 @@ class PDFReportGenerator:
         self.filename = os.path.basename(image_path)
         self.output_dir = output_dir
 
-    def _severity_color(self, pdf: FPDF, severity: str):
-        """Configure fill color based on finding severity."""
-        sev = severity.lower()
-        if sev == "critical":
-            pdf.set_text_color(220, 38, 38) # Red
-        elif sev == "high":
-            pdf.set_text_color(234, 88, 12) # Orange
-        elif sev == "medium":
-            pdf.set_text_color(202, 138, 4) # Yellow/Gold
-        else:
-            pdf.set_text_color(37, 99, 235) # Blue
-
     def generate(self) -> str:
-        """Draw and export the PDF report."""
-        pdf_path = os.path.join(self.output_dir, f"report_{os.path.splitext(self.filename)[0]}.pdf")
-        
-        pdf = StegXtractPDF(orientation='P', unit='mm', format='A4')
+        """Build and export the PDF.  Returns the file path."""
+        if FPDF is None:
+            raise ImportError("fpdf2 is not installed. Run: pip install fpdf2")
+
+        pdf_path = os.path.join(
+            self.output_dir, f"report_{os.path.splitext(self.filename)[0]}.pdf"
+        )
+
+        pdf = StegXtractPDF(orientation="P", unit="mm", format="A4")
         pdf.alias_nb_pages()
-        pdf.add_page()
-        pdf.set_auto_page_break(auto=True, margin=15)
+        pdf.set_auto_page_break(auto=True, margin=18)
 
-        # Title
-        pdf.set_font('Helvetica', 'B', 24)
-        pdf.set_text_color(15, 23, 42) # Slate 900
-        pdf.cell(0, 15, 'StegXtract Analysis Report', ln=1)
-        
-        pdf.set_font('Helvetica', 'I', 10)
-        pdf.set_text_color(71, 85, 105) # Slate 600
-        pdf.cell(0, 5, f'Target: {self.filename}  |  Generated on: {datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}', ln=1)
-        pdf.ln(5)
-
-        # ----------------------------------------------------
-        # 1. Executive Summary Table
-        # ----------------------------------------------------
-        pdf.set_font('Helvetica', 'B', 14)
-        pdf.set_text_color(15, 23, 42)
-        pdf.cell(0, 10, '1. Executive Summary', ln=1)
-        
-        pdf.set_font('Helvetica', '', 10)
-        pdf.cell(50, 8, 'Target File:', 1)
-        pdf.cell(0, 8, self.filename, 1, 1)
-        
         fa = self.results.get("file_analysis", {})
-        size = fa.get("file_info", {}).get("size_bytes", 0)
-        pdf.cell(50, 8, 'File Size:', 1)
-        pdf.cell(0, 8, f'{size} bytes', 1, 1)
-        
-        detected_type = fa.get("magic_bytes", {}).get("detected_type", "Unknown")
-        pdf.cell(50, 8, 'Detected Magic Type:', 1)
-        pdf.cell(0, 8, detected_type, 1, 1)
-
-        # Scan indicators to calculate verdict
-        findings_critical = []
-        findings_high = []
-        findings_medium = []
-
-        fa_res = fa
-        if fa_res.get("extension_mismatch", {}).get("mismatch"):
-            findings_high.append("Extension mismatch vs magic bytes")
-        if fa_res.get("trailer_analysis", {}).get("has_appended_data"):
-            findings_high.append("Bytes appended after end-of-file trailer")
-            
+        meta = self.results.get("metadata_analysis", {})
         sa = self.results.get("strings_analysis", {})
-        if sa.get("flags_found"):
-            for f in sa["flags_found"]:
-                findings_critical.append(f"Flag in strings: {f}")
-        if sa.get("base64_strings"):
-            for b in sa["base64_strings"]:
-                findings_medium.append(f"Decoded Base64: {b['decoded']}")
-
+        ha = self.results.get("hex_analysis", {})
+        fs = self.results.get("format_specific", {})
         lsb = self.results.get("lsb_analysis", {})
-        if lsb.get("flags_found"):
-            for f in lsb["flags_found"]:
-                findings_critical.append(f"Flag in LSB: {f}")
-        if lsb.get("successful_extractions"):
-            for ext in lsb["successful_extractions"]:
-                findings_high.append(f"LSB text ({ext['channel_key']})")
-
-        pa = self.results.get("format_specific", {})
-        if pa.get("crc_errors"):
-            findings_high.append(f"{len(pa['crc_errors'])} PNG CRC errors")
-        if pa.get("dimension_brute_force", {}).get("status") == "DIMENSIONS RECOVERED":
-            findings_critical.append("Corrected IHDR cropped dimensions")
-
+        pix = self.results.get("pixel_analysis", {})
+        va = self.results.get("visual_analysis", {})
         ea = self.results.get("embedded_analysis", {})
-        if ea.get("extracted_files"):
-            for ex in ea["extracted_files"]:
-                findings_critical.append(f"Carved file: {ex['name']}")
+        enc = self.results.get("encoding_detection", {})
+        ext_tools = self.results.get("external_tools", {})
 
-        verdict = "STEGO DETECTED" if findings_critical else ("SUSPICIOUS" if findings_high else "CLEAN")
-        pdf.cell(50, 8, 'Forensic Verdict:', 1)
-        if verdict == "STEGO DETECTED":
-            pdf.set_text_color(220, 38, 38)
-            pdf.set_font('Helvetica', 'B', 10)
-        elif verdict == "SUSPICIOUS":
-            pdf.set_text_color(234, 88, 12)
-            pdf.set_font('Helvetica', 'B', 10)
+        # ── Collect findings ──────────────────────────────────────────
+        findings = self._collect_findings(fa, sa, lsb, fs, ea, pix, meta, enc, ext_tools)
+        total = sum(len(v) for v in findings.values())
+        if findings["critical"]:
+            verdict = "STEGO DETECTED"
+            vr, vg, vb = 220, 38, 38
+        elif findings["high"]:
+            verdict = "SUSPICIOUS"
+            vr, vg, vb = 234, 88, 12
+        elif findings["medium"]:
+            verdict = "INCONCLUSIVE"
+            vr, vg, vb = 202, 138, 4
         else:
-            pdf.set_text_color(22, 163, 74)
-            pdf.set_font('Helvetica', 'B', 10)
-            
-        pdf.cell(0, 8, verdict, 1, 1)
+            verdict = "CLEAN"
+            vr, vg, vb = 22, 163, 74
+
+        # ── Cover page ────────────────────────────────────────────────
+        pdf.add_page()
+        pdf.set_font("Helvetica", "B", 28)
         pdf.set_text_color(15, 23, 42)
-        pdf.set_font('Helvetica', '', 10)
+        pdf.ln(25)
+        pdf.cell(0, 15, "StegXtract v2.0", ln=1, align="C")
+        pdf.set_font("Helvetica", "", 14)
+        pdf.set_text_color(100, 116, 139)
+        pdf.cell(0, 10, "Steganography Forensic Analysis Report", ln=1, align="C")
+        pdf.ln(15)
+
+        pdf.set_font("Helvetica", "", 11)
+        pdf.set_text_color(30, 30, 30)
+        pdf.cell(0, 8, f"Target: {self.filename}", ln=1, align="C")
+        pdf.cell(0, 8, f"Size: {_g(fa, 'file_info', 'size_bytes', default=0):,} bytes", ln=1, align="C")
+        pdf.cell(0, 8, f"Date: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", ln=1, align="C")
+        pdf.ln(10)
+
+        # Verdict badge
+        pdf.set_font("Helvetica", "B", 18)
+        pdf.set_text_color(vr, vg, vb)
+        pdf.cell(0, 12, f"VERDICT: {verdict}", ln=1, align="C")
+        pdf.set_font("Helvetica", "", 10)
+        pdf.set_text_color(80, 80, 80)
+        pdf.cell(0, 8, f"Total Findings: {total}", ln=1, align="C")
+
+        # ── 1. Executive Summary ──────────────────────────────────────
+        pdf.add_page()
+        pdf.section_title(1, "Executive Summary")
+
+        pdf.kv_row("Target File", self.filename)
+        pdf.kv_row("Full Path", self.image_path[:90])
+        pdf.kv_row("File Size", f"{_g(fa, 'file_info', 'size_bytes', default=0):,} bytes")
+        pdf.kv_row("Magic Type", str(_g(fa, 'magic_bytes', 'detected_type', default='Unknown')))
+        pdf.kv_row("Shannon Entropy", str(_g(fa, 'entropy', 'entropy', default='N/A')))
+        pdf.kv_row("Forensic Verdict", verdict)
+        pdf.kv_row("Findings", f"C:{len(findings['critical'])} H:{len(findings['high'])} M:{len(findings['medium'])} L:{len(findings['low'])}")
         pdf.ln(5)
 
-        # ----------------------------------------------------
-        # 2. Findings Indicators
-        # ----------------------------------------------------
-        pdf.set_font('Helvetica', 'B', 14)
-        pdf.cell(0, 10, '2. Findings & Threat Indicators', ln=1)
-        
-        pdf.set_font('Helvetica', '', 10)
-        if not findings_critical and not findings_high and not findings_medium:
-            pdf.cell(0, 8, 'No suspicious steganographic indicators found in automated scans.', ln=1)
-        else:
-            for f in findings_critical:
-                self._severity_color(pdf, "critical")
-                pdf.cell(30, 8, '  CRITICAL: ', 0)
-                pdf.set_text_color(15, 23, 42)
-                pdf.cell(0, 8, f, 0, 1)
-            for f in findings_high:
-                self._severity_color(pdf, "high")
-                pdf.cell(30, 8, '  HIGH: ', 0)
-                pdf.set_text_color(15, 23, 42)
-                pdf.cell(0, 8, f, 0, 1)
-            for f in findings_medium:
-                self._severity_color(pdf, "medium")
-                pdf.cell(30, 8, '  MEDIUM: ', 0)
-                pdf.set_text_color(15, 23, 42)
-                pdf.cell(0, 8, f, 0, 1)
-        pdf.ln(5)
+        # Key findings
+        if total > 0:
+            pdf.set_font("Helvetica", "B", 11)
+            pdf.set_text_color(15, 23, 42)
+            pdf.cell(0, 8, "Key Findings:", ln=1)
+            for sev in ("critical", "high", "medium", "low"):
+                for f in findings[sev][:5]:
+                    pdf.finding_line(sev, f)
+            pdf.ln(3)
 
-        # ----------------------------------------------------
-        # 3. File Hashes
-        # ----------------------------------------------------
-        pdf.set_font('Helvetica', 'B', 14)
-        pdf.cell(0, 10, '3. File Integrity & Hashes', ln=1)
-        
-        pdf.set_font('Helvetica', '', 10)
+        # ── 2. File Integrity ─────────────────────────────────────────
+        pdf.section_title(2, "File Integrity & Hashes")
         hashes = fa.get("hashes", {})
-        pdf.cell(40, 8, 'MD5:', 1)
-        pdf.set_font('Courier', '', 9)
-        pdf.cell(0, 8, hashes.get("md5", "N/A"), 1, 1)
-        
-        pdf.set_font('Helvetica', '', 10)
-        pdf.cell(40, 8, 'SHA-1:', 1)
-        pdf.set_font('Courier', '', 9)
-        pdf.cell(0, 8, hashes.get("sha1", "N/A"), 1, 1)
-        
-        pdf.set_font('Helvetica', '', 10)
-        pdf.cell(40, 8, 'SHA-256:', 1)
-        pdf.set_font('Courier', '', 9)
-        pdf.cell(0, 8, hashes.get("sha256", "N/A"), 1, 1)
-        
-        pdf.set_font('Helvetica', '', 10)
-        pdf.ln(5)
+        pdf.kv_row("MD5", hashes.get("md5", "N/A"))
+        pdf.kv_row("SHA-1", hashes.get("sha1", "N/A"))
+        pdf.kv_row("SHA-256", hashes.get("sha256", "N/A"))
 
-        # ----------------------------------------------------
-        # 4. Strings & Flags
-        # ----------------------------------------------------
-        pdf.set_font('Helvetica', 'B', 14)
-        pdf.cell(0, 10, '4. Extracted Strings & Flags', ln=1)
-        
-        pdf.set_font('Helvetica', '', 10)
-        pdf.cell(0, 6, f'Total ASCII strings extracted: {sa.get("ascii_strings_count", 0)}', ln=1)
-        pdf.cell(0, 6, f'Total Unicode strings extracted: {sa.get("unicode_strings_count", 0)}', ln=1)
-        
+        # Trailer
+        trailer = fa.get("trailer", fa.get("trailer_analysis", {}))
+        if isinstance(trailer, dict):
+            pdf.kv_row("EOF Trailer", trailer.get("status", "N/A"))
+            if trailer.get("has_appended_data"):
+                pdf.kv_row("Appended Bytes", str(trailer.get("appended_bytes_count", 0)))
+        pdf.ln(3)
+
+        # ── 3. Metadata ──────────────────────────────────────────────
+        pdf.section_title(3, "Metadata Analysis")
+        exif = meta.get("exif", _g(meta, "exif_analysis", "exif", default={}))
+        if isinstance(exif, dict) and exif:
+            cols = [("Tag", 50), ("Value", 140)]
+            pdf.table_header(cols)
+            for k, v in list(exif.items())[:15]:
+                pdf.table_row([str(k), str(v)[:80]], [50, 140])
+
+        gps = meta.get("gps", _g(meta, "exif_analysis", "gps", default={}))
+        if isinstance(gps, dict) and "latitude" in gps:
+            pdf.ln(2)
+            pdf.kv_row("GPS Latitude", str(gps["latitude"]))
+            pdf.kv_row("GPS Longitude", str(gps["longitude"]))
+        pdf.ln(3)
+
+        # ── 4. Strings & Flags ────────────────────────────────────────
+        pdf.section_title(4, "Strings & Flags")
+        pdf.set_font("Helvetica", "", 9)
+        pdf.cell(0, 6, f"ASCII strings: {sa.get('ascii_strings_count', 0)}  |  Unicode strings: {sa.get('unicode_strings_count', 0)}", ln=1)
         if sa.get("flags_found"):
             pdf.ln(2)
-            pdf.set_font('Helvetica', 'B', 11)
+            pdf.set_font("Helvetica", "B", 10)
             pdf.set_text_color(220, 38, 38)
-            pdf.cell(0, 8, 'Flags Found:', ln=1)
-            pdf.set_font('Courier', 'B', 10)
+            pdf.cell(0, 7, "FLAGS DETECTED:", ln=1)
+            pdf.set_font("Courier", "B", 10)
             for f in sa["flags_found"]:
-                pdf.cell(0, 6, f'  {f}', ln=1)
-            pdf.set_text_color(15, 23, 42)
-            pdf.set_font('Helvetica', '', 10)
-        pdf.ln(5)
+                pdf.cell(0, 6, f"  {_safe_str(f)}", ln=1)
+            pdf.set_text_color(30, 30, 30)
+        pdf.ln(3)
 
-        # ----------------------------------------------------
-        # 5. LSB Analysis
-        # ----------------------------------------------------
-        pdf.set_font('Helvetica', 'B', 14)
-        pdf.cell(0, 10, '5. LSB Randomness Statistics', ln=1)
-        
-        pdf.set_font('Helvetica', 'B', 9)
-        pdf.cell(30, 8, 'Channel', 1)
-        pdf.cell(40, 8, 'One\'s Ratio', 1)
-        pdf.cell(40, 8, 'Run Ratio', 1)
-        pdf.cell(40, 8, 'Byte Entropy', 1)
-        pdf.cell(0, 8, 'Verdict', 1, 1)
-        
-        pdf.set_font('Helvetica', '', 9)
-        for k, v in lsb.get("lsb_randomness", {}).items():
-            pdf.cell(30, 8, k, 1)
-            pdf.cell(40, 8, f'{v.get("ratio_ones", 0):.4f}', 1)
-            pdf.cell(40, 8, f'{v.get("run_ratio", 0):.4f}', 1)
-            pdf.cell(40, 8, f'{v.get("byte_entropy", 0):.4f}', 1)
-            pdf.cell(0, 8, v.get("verdict"), 1, 1)
-            
+        # ── 5. LSB Analysis ──────────────────────────────────────────
+        pdf.section_title(5, "LSB Analysis")
+        lsb_rand = lsb.get("lsb_randomness", {})
+        if isinstance(lsb_rand, dict) and lsb_rand:
+            cols = [("Channel", 30), ("1's Ratio", 30), ("Run Ratio", 30), ("Entropy", 30), ("Verdict", 70)]
+            pdf.table_header(cols)
+            for k, v in lsb_rand.items():
+                if isinstance(v, dict):
+                    pdf.table_row(
+                        [k, f"{v.get('ratio_ones', 0):.4f}", f"{v.get('run_ratio', 0):.4f}",
+                         f"{v.get('byte_entropy', 0):.4f}", str(v.get('verdict', 'N/A'))],
+                        [30, 30, 30, 30, 70],
+                    )
+
+        if lsb.get("flags_found"):
+            pdf.ln(2)
+            pdf.set_font("Helvetica", "B", 10)
+            pdf.set_text_color(220, 38, 38)
+            pdf.cell(0, 7, "FLAGS FOUND IN LSB:", ln=1)
+            pdf.set_font("Courier", "B", 10)
+            for f in lsb["flags_found"]:
+                pdf.cell(0, 6, f"  {_safe_str(f)}", ln=1)
+            pdf.set_text_color(30, 30, 30)
+
         if lsb.get("successful_extractions"):
             pdf.ln(2)
-            pdf.set_font('Helvetica', 'B', 10)
-            pdf.cell(0, 8, 'LSB Readable Strings found:', ln=1)
-            pdf.set_font('Courier', '', 9)
-            for ext in lsb["successful_extractions"][:5]:
-                pdf.multi_cell(0, 5, f'[{ext["channel_key"]} plane] Order: {ext["order"]} -> {ext["text_preview"][:150]}...', 0, 1)
-            pdf.set_font('Helvetica', '', 10)
-        pdf.ln(5)
+            pdf.set_font("Helvetica", "B", 9)
+            pdf.cell(0, 7, "Readable LSB payloads:", ln=1)
+            pdf.set_font("Courier", "", 8)
+            for e in lsb["successful_extractions"][:5]:
+                try:
+                    text = f"[{e.get('channel_key', '?')}] {_safe_str(e.get('text_preview', ''))[:120]}"
+                    pdf.multi_cell(0, 5, text)
+                except Exception:
+                    pass
+        pdf.ln(3)
 
-        # ----------------------------------------------------
-        # 6. Embedded Files (Carver)
-        # ----------------------------------------------------
-        pdf.set_font('Helvetica', 'B', 14)
-        pdf.cell(0, 10, '6. Embedded Archives / Files', ln=1)
-        
-        if not ea.get("findings"):
-            pdf.cell(0, 8, 'No embedded file signatures found in binary.', ln=1)
+        # ── 6. Statistical Analysis ──────────────────────────────────
+        pdf.section_title(6, "Statistical Pixel Analysis")
+        if isinstance(pix, dict) and not pix.get("error"):
+            ov = pix.get("overall_verdict", "N/A")
+            pdf.kv_row("Overall Verdict", str(ov))
+
+            # Chi-square
+            chi_ch = _g(pix, "chi_square", "channels", default={})
+            if isinstance(chi_ch, dict) and chi_ch:
+                pdf.ln(2)
+                pdf.set_font("Helvetica", "B", 10)
+                pdf.cell(0, 7, "Chi-Square Test:", ln=1)
+                cols = [("Channel", 30), ("Chi2", 35), ("P-Value", 35), ("Verdict", 90)]
+                pdf.table_header(cols)
+                for k, v in chi_ch.items():
+                    if isinstance(v, dict):
+                        pdf.table_row(
+                            [k, str(v.get('chi2_statistic', 'N/A'))[:10],
+                             str(v.get('p_value', 'N/A'))[:10], str(v.get('verdict', 'N/A'))],
+                            [30, 35, 35, 90],
+                        )
+
+            # RS analysis
+            rs_ch = _g(pix, "rs_analysis", "channels", default={})
+            if isinstance(rs_ch, dict) and rs_ch:
+                pdf.ln(2)
+                pdf.set_font("Helvetica", "B", 10)
+                pdf.cell(0, 7, "RS Analysis:", ln=1)
+                cols = [("Channel", 25), ("R(M)", 25), ("S(M)", 25), ("R(-M)", 25), ("S(-M)", 25), ("Est.%", 25), ("Verdict", 40)]
+                pdf.table_header(cols)
+                for k, v in rs_ch.items():
+                    if isinstance(v, dict):
+                        est = (v.get("estimated_message_length", 0) or 0) * 100
+                        pdf.table_row(
+                            [k, str(v.get('R_M', ''))[:8], str(v.get('S_M', ''))[:8],
+                             str(v.get('R_neg_M', ''))[:8], str(v.get('S_neg_M', ''))[:8],
+                             f"{est:.1f}", str(v.get('verdict', ''))[:20]],
+                            [25, 25, 25, 25, 25, 25, 40],
+                        )
+        pdf.ln(3)
+
+        # ── 7. Embedded Files ────────────────────────────────────────
+        pdf.section_title(7, "Embedded Files & Carving")
+        extracted = ea.get("extracted_files", []) if isinstance(ea, dict) else []
+        if extracted:
+            cols = [("File Type", 50), ("Offset", 30), ("Size", 40), ("Status", 70)]
+            pdf.table_header(cols)
+            for ex in extracted:
+                saved = os.path.basename(ex.get("saved_path", "")) if ex.get("saved_path") else "Extracted"
+                pdf.table_row(
+                    [str(ex.get('name', '?')), str(ex.get('offset', '?')),
+                     f"{ex.get('size_bytes', 0):,} bytes", saved],
+                    [50, 30, 40, 70],
+                )
         else:
-            pdf.set_font('Helvetica', 'B', 9)
-            pdf.cell(50, 8, 'File Type', 1)
-            pdf.cell(30, 8, 'Offset', 1)
-            pdf.cell(35, 8, 'Size (Bytes)', 1)
-            pdf.cell(0, 8, 'Status', 1, 1)
-            
-            pdf.set_font('Helvetica', '', 9)
-            for ex in ea.get("extracted_files", []):
-                pdf.cell(50, 8, ex["name"], 1)
-                pdf.cell(30, 8, str(ex["offset"]), 1)
-                pdf.cell(35, 8, f'{ex.get("size_bytes", 0)} bytes', 1)
-                pdf.cell(0, 8, f'Extracted', 1, 1)
-        pdf.ln(5)
+            pdf.set_font("Helvetica", "", 9)
+            pdf.cell(0, 7, "No embedded files detected.", ln=1)
+        pdf.ln(3)
 
+        # ── 8. Encoding Detection ────────────────────────────────────
+        pdf.section_title(8, "Encoding Detection")
+        if isinstance(enc, dict) and enc.get("decoded_results"):
+            decoded = enc["decoded_results"]
+            cols = [("Encoding", 40), ("Confidence", 25), ("Decoded Data", 125)]
+            pdf.table_header(cols)
+            for dr in decoded[:10]:
+                conf = dr.get("confidence", 0)
+                pdf.table_row(
+                    [str(dr.get('encoding_type', '?')), f"{conf:.0%}",
+                     str(dr.get('decoded_data', ''))[:60]],
+                    [40, 25, 125],
+                )
+            enc_flags = enc.get("flags_found", [])
+            if enc_flags:
+                pdf.ln(2)
+                pdf.set_font("Helvetica", "B", 10)
+                pdf.set_text_color(220, 38, 38)
+                pdf.cell(0, 7, "FLAGS FOUND VIA DECODING:", ln=1)
+                pdf.set_font("Courier", "B", 10)
+                for f in enc_flags:
+                    pdf.cell(0, 6, f"  {_safe_str(f)}", ln=1)
+                pdf.set_text_color(30, 30, 30)
+        else:
+            pdf.set_font("Helvetica", "", 9)
+            status = enc.get("status", enc.get("summary", "Not available")) if isinstance(enc, dict) else "N/A"
+            pdf.cell(0, 7, str(status), ln=1)
+        pdf.ln(3)
+
+        # ── 9. Visual Analysis ───────────────────────────────────────
+        pdf.section_title(9, "Visual Analysis")
+        if isinstance(va, dict) and not va.get("error"):
+            generated = va.get("generated_files", va.get("files", []))
+            if isinstance(generated, list) and generated:
+                pdf.set_font("Helvetica", "", 9)
+                pdf.cell(0, 7, f"Generated {len(generated)} visual analysis images.", ln=1)
+                # Try to embed up to 4 images
+                embedded_count = 0
+                for gf in generated[:8]:
+                    img_path = gf if isinstance(gf, str) else gf.get("path", "")
+                    if os.path.isfile(img_path) and embedded_count < 4:
+                        try:
+                            pdf.ln(2)
+                            pdf.set_font("Helvetica", "I", 8)
+                            pdf.cell(0, 5, os.path.basename(img_path), ln=1)
+                            # Scale to fit page width
+                            pdf.image(img_path, x=10, w=190)
+                            pdf.ln(3)
+                            embedded_count += 1
+                        except Exception as e:
+                            logger.debug("Failed to embed image %s: %s", img_path, e)
+            else:
+                pdf.set_font("Helvetica", "", 9)
+                pdf.cell(0, 7, "Visual analysis images generated - see output directory.", ln=1)
+        else:
+            pdf.set_font("Helvetica", "", 9)
+            pdf.cell(0, 7, "Visual analysis was skipped or not available.", ln=1)
+        pdf.ln(3)
+
+        # ── 10. External Tools ───────────────────────────────────────
+        pdf.section_title(10, "External Tools")
+        if isinstance(ext_tools, dict) and ext_tools:
+            for tool_name, tool_res in ext_tools.items():
+                if not isinstance(tool_res, dict):
+                    continue
+                status = tool_res.get("status", "unknown")
+                pdf.set_font("Helvetica", "B", 10)
+                pdf.set_text_color(15, 23, 42)
+                emoji = "[OK]" if status == "success" else ("[SKIP]" if status == "skipped" else "[ERR]")
+                pdf.cell(0, 7, f"{emoji} {tool_name} - {status.upper()}", ln=1)
+                pdf.set_font("Helvetica", "", 8)
+                pdf.set_text_color(30, 30, 30)
+                if status == "success":
+                    tool_findings = tool_res.get("findings", [])
+                    for tf in tool_findings[:3]:
+                        pdf.cell(0, 5, f"  - {_safe_str(tf)[:100]}", ln=1)
+        else:
+            pdf.set_font("Helvetica", "", 9)
+            pdf.cell(0, 7, "External tools were skipped or not available.", ln=1)
+
+        # ── Output ────────────────────────────────────────────────────
         pdf.output(pdf_path)
         return pdf_path
+
+    # ------------------------------------------------------------------ #
+    #  Findings collector                                                 #
+    # ------------------------------------------------------------------ #
+
+    def _collect_findings(self, fa, sa, lsb, fs, ea, pix, meta, enc, ext) -> Dict[str, List[str]]:
+        """Categorize all findings by severity."""
+        result = {"critical": [], "high": [], "medium": [], "low": []}
+
+        if isinstance(fa, dict):
+            if _g(fa, "extension_mismatch", "mismatch"):
+                result["high"].append("Extension mismatch detected")
+            trailer = fa.get("trailer", fa.get("trailer_analysis", {}))
+            if isinstance(trailer, dict) and trailer.get("has_appended_data"):
+                result["high"].append(f"Appended data: {trailer.get('appended_bytes_count', 0):,} bytes")
+            if _g(fa, "dual_headers", "found"):
+                result["high"].append("Multiple file headers found")
+            if _g(fa, "polyglot", "is_polyglot"):
+                result["critical"].append("Polyglot file detected")
+
+        if isinstance(sa, dict):
+            for f in sa.get("flags_found", []):
+                result["critical"].append(f"Flag in strings: {f}")
+
+        if isinstance(lsb, dict):
+            for f in lsb.get("flags_found", []):
+                result["critical"].append(f"Flag in LSB: {f}")
+            for e in lsb.get("successful_extractions", [])[:3]:
+                result["high"].append(f"LSB payload: {e.get('channel_key', '?')}")
+
+        if isinstance(fs, dict):
+            if fs.get("crc_errors"):
+                result["high"].append(f"{len(fs['crc_errors'])} PNG CRC errors")
+            dim = fs.get("dimension_brute_force", {})
+            if isinstance(dim, dict) and dim.get("status") == "DIMENSIONS RECOVERED":
+                result["critical"].append("PNG dimensions corrected")
+
+        if isinstance(ea, dict):
+            for ex in ea.get("extracted_files", []):
+                result["critical"].append(f"Embedded file: {ex.get('name')}")
+
+        if isinstance(enc, dict):
+            for f in enc.get("flags_found", []):
+                result["critical"].append(f"Flag via decoding: {f}")
+
+        if isinstance(ext, dict):
+            for t, r in ext.items():
+                if isinstance(r, dict) and r.get("status") == "success":
+                    result["critical"].append(f"Tool success: {t}")
+
+        return result

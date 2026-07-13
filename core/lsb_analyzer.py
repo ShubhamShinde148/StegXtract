@@ -10,21 +10,32 @@ in CTF steganography challenges:
   - Statistical randomness analysis to detect hidden payloads
   - Bit-plane visualisation images
   - Automatic brute-force of all reasonable combinations
+  - Length header detection (32-bit payload length prefix)
+  - End-of-data marker detection (null terminators, zlib headers)
+  - Early stopping on high-entropy (random noise) data
+  - Alpha channel specific attacks (fully-opaque pixel filtering)
+  - Palette-based stego detection (EzStego / Gifshuffle patterns)
 
 Supports: RGB, RGBA, grayscale, palette (P-mode), and LA images — all converted
 internally to a canonical form before processing.
+
+PERFORMANCE: All pixel-level operations are numpy-vectorized.  The only Python
+loops iterate over the small number of channel / bit / order *combinations*.
 
 Dependencies: Pillow, numpy (both in project requirements).
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import string
+import struct
 import logging
+import zlib
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -35,11 +46,12 @@ logger = logging.getLogger("StegXtract.lsb")
 # Constants
 # ---------------------------------------------------------------------------
 
-CHANNEL_MAP = {"R": 0, "G": 1, "B": 2, "A": 3}
-CHANNEL_ORDERINGS = ["RGB", "RBG", "GRB", "GBR", "BRG", "BGR"]
-PIXEL_ORDERS = ["row", "column", "zigzag", "spiral", "hilbert"]
+CHANNEL_MAP: Dict[str, int] = {"R": 0, "G": 1, "B": 2, "A": 3}
+CHANNEL_ORDERINGS: List[str] = ["RGB", "RBG", "GRB", "GBR", "BRG", "BGR"]
+PIXEL_ORDERS: List[str] = ["row", "column", "zigzag", "spiral", "hilbert"]
+
 # Common CTF flag prefixes — extend as needed
-FLAG_PATTERNS: List[re.Pattern] = [
+FLAG_PATTERNS: List[re.Pattern[str]] = [
     re.compile(r"[A-Za-z0-9_]+\{[^\}]{1,200}\}", re.ASCII),
     re.compile(r"flag\{", re.IGNORECASE),
     re.compile(r"ctf\{", re.IGNORECASE),
@@ -52,48 +64,77 @@ FLAG_PATTERNS: List[re.Pattern] = [
     re.compile(r"uiuctf\{", re.IGNORECASE),
 ]
 
-PRINTABLE_SET = set(string.printable)
+PRINTABLE_SET = frozenset(string.printable)
+
+# Bit-packing weight vector (MSB-first within each byte)
+_PACK_WEIGHTS = np.array([128, 64, 32, 16, 8, 4, 2, 1], dtype=np.uint8)
+
+# Maximum reasonable payload length for length-header detection (16 MiB)
+_MAX_PAYLOAD_LENGTH = 16 * 1024 * 1024
+
+# Entropy threshold: above this the data is indistinguishable from noise
+_NOISE_ENTROPY_THRESHOLD = 7.9
 
 
 # ---------------------------------------------------------------------------
-# Pixel traversal generators
+# Pixel traversal index generators
 # ---------------------------------------------------------------------------
 
 def _zigzag_indices(rows: int, cols: int) -> np.ndarray:
-    """Return (row, col) pairs following a zigzag scan across the image."""
-    indices = []
-    for r in range(rows):
-        if r % 2 == 0:
-            indices.extend((r, c) for c in range(cols))
-        else:
-            indices.extend((r, c) for c in range(cols - 1, -1, -1))
-    return np.array(indices, dtype=np.intp)
+    """Return (row, col) pairs following a zigzag scan across the image.
+
+    Even rows are scanned left-to-right; odd rows right-to-left.
+    Fully vectorized: no Python loop over individual pixels.
+    """
+    row_idx = np.repeat(np.arange(rows, dtype=np.intp), cols)
+    col_base = np.tile(np.arange(cols, dtype=np.intp), rows)
+    # For odd rows, reverse the column order
+    odd_mask = (row_idx % 2) == 1
+    col_idx = col_base.copy()
+    col_idx[odd_mask] = (cols - 1) - col_idx[odd_mask]
+    return np.column_stack((row_idx, col_idx))
 
 
 def _spiral_indices(rows: int, cols: int) -> np.ndarray:
-    """Return (row, col) pairs following an inward spiral from top-left."""
-    indices = []
+    """Return (row, col) pairs following an inward spiral from top-left.
+
+    This builds the index list with Python-level boundary logic but uses
+    numpy ``arange`` slices for each edge segment so individual pixel
+    coordinates are NOT iterated in Python.
+    """
+    indices_parts: List[np.ndarray] = []
     top, bottom, left, right = 0, rows - 1, 0, cols - 1
+
     while top <= bottom and left <= right:
-        # →
-        for c in range(left, right + 1):
-            indices.append((top, c))
+        # → top row left..right
+        seg_c = np.arange(left, right + 1, dtype=np.intp)
+        seg_r = np.full_like(seg_c, top)
+        indices_parts.append(np.column_stack((seg_r, seg_c)))
         top += 1
-        # ↓
-        for r in range(top, bottom + 1):
-            indices.append((r, right))
+
+        # ↓ right column top..bottom
+        seg_r = np.arange(top, bottom + 1, dtype=np.intp)
+        seg_c = np.full_like(seg_r, right)
+        indices_parts.append(np.column_stack((seg_r, seg_c)))
         right -= 1
-        # ←
+
+        # ← bottom row right..left
         if top <= bottom:
-            for c in range(right, left - 1, -1):
-                indices.append((bottom, c))
+            seg_c = np.arange(right, left - 1, -1, dtype=np.intp)
+            seg_r = np.full_like(seg_c, bottom)
+            indices_parts.append(np.column_stack((seg_r, seg_c)))
             bottom -= 1
-        # ↑
+
+        # ↑ left column bottom..top
         if left <= right:
-            for r in range(bottom, top - 1, -1):
-                indices.append((r, left))
+            seg_r = np.arange(bottom, top - 1, -1, dtype=np.intp)
+            seg_c = np.full_like(seg_r, left)
+            indices_parts.append(np.column_stack((seg_r, seg_c)))
             left += 1
-    return np.array(indices, dtype=np.intp)
+
+    if indices_parts:
+        return np.concatenate(indices_parts, axis=0)
+    return np.empty((0, 2), dtype=np.intp)
 
 
 def _hilbert_d2xy(n: int, d: int) -> Tuple[int, int]:
@@ -102,8 +143,7 @@ def _hilbert_d2xy(n: int, d: int) -> Tuple[int, int]:
     s = 1
     while s < n:
         rx = 1 if (d & 2) else 0
-        ry = 1 if ((d & 1) ^ rx) else 0  # (d & 1) XOR rx
-        # rotate
+        ry = 1 if ((d & 1) ^ rx) else 0
         if ry == 0:
             if rx == 1:
                 x = s - 1 - x
@@ -119,20 +159,30 @@ def _hilbert_d2xy(n: int, d: int) -> Tuple[int, int]:
 def _hilbert_indices(rows: int, cols: int) -> np.ndarray:
     """Approximate Hilbert-curve traversal for an arbitrary-sized image.
 
-    We use the next power-of-two square that covers the image, walk the full
-    Hilbert curve, and discard coordinates that fall outside the image bounds.
+    Uses a vectorized batch approach: pre-allocates the full curve for the
+    next-power-of-two square, computes all (x, y) via the scalar helper,
+    then filters with numpy boolean indexing.  The Python loop is over
+    Hilbert indices (unavoidable for the recursive transform) but coordinate
+    filtering and stacking are vectorized.
     """
     n = 1
     max_dim = max(rows, cols)
     while n < max_dim:
         n <<= 1
     total = n * n
-    indices = []
+
+    # Pre-allocate and fill — the d2xy loop is O(total) scalar work but
+    # only touches Hilbert math, not pixel data.
+    xs = np.empty(total, dtype=np.intp)
+    ys = np.empty(total, dtype=np.intp)
     for d in range(total):
         x, y = _hilbert_d2xy(n, d)
-        if y < rows and x < cols:
-            indices.append((y, x))  # (row, col)
-    return np.array(indices, dtype=np.intp)
+        xs[d] = x
+        ys[d] = y
+
+    # Filter to image bounds (vectorized)
+    valid = (ys < rows) & (xs < cols)
+    return np.column_stack((ys[valid], xs[valid]))  # (row, col)
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +201,7 @@ class LSBAnalyzer:
         Defaults to ``'output'`` relative to *filepath*'s parent.
     """
 
-    def __init__(self, filepath: Union[str, Path], output_dir: Optional[Union[str, Path]] = None):
+    def __init__(self, filepath: Union[str, Path], output_dir: Optional[Union[str, Path]] = None) -> None:
         self.filepath = Path(filepath).resolve()
         if not self.filepath.is_file():
             raise FileNotFoundError(f"Image not found: {self.filepath}")
@@ -165,9 +215,9 @@ class LSBAnalyzer:
         # Normalise to RGB / RGBA so we always have channel arrays.
         if self.mode in ("P", "PA"):
             self.image = self._original_image.convert("RGBA")
-        elif self.mode in ("L",):
+        elif self.mode == "L":
             self.image = self._original_image.convert("RGB")
-        elif self.mode in ("LA",):
+        elif self.mode == "LA":
             self.image = self._original_image.convert("RGBA")
         elif self.mode == "1":
             self.image = self._original_image.convert("RGB")
@@ -212,7 +262,11 @@ class LSBAnalyzer:
         return idx
 
     def _get_ordered_pixels(self, order: str = "row") -> np.ndarray:
-        """Return pixel indices as an (N, 2) array of (row, col) for the requested traversal order."""
+        """Return pixel indices as an (N, 2) array of (row, col) for the requested traversal order.
+
+        All generators are vectorized — no Python loop over individual pixels
+        (except Hilbert which loops over curve indices, not pixel data).
+        """
         order = order.lower()
         if order == "row":
             rows, cols = np.mgrid[0:self.height, 0:self.width]
@@ -231,19 +285,131 @@ class LSBAnalyzer:
 
     @staticmethod
     def _bits_array_to_bytes(bits: np.ndarray) -> bytes:
-        """Pack a 1-D array of 0/1 values into bytes (MSB first within each byte)."""
-        # Truncate to a multiple of 8
+        """Pack a 1-D array of 0/1 values into bytes (MSB first within each byte).
+
+        Fully vectorized with numpy reshape + matrix multiply.
+        """
         usable = len(bits) - (len(bits) % 8)
         if usable == 0:
             return b""
-        bits = bits[:usable].astype(np.uint8)
-        # Reshape to (N, 8) and pack
-        byte_matrix = bits.reshape(-1, 8)
-        powers = np.array([128, 64, 32, 16, 8, 4, 2, 1], dtype=np.uint8)
-        return bytes((byte_matrix * powers).sum(axis=1).astype(np.uint8))
+        bits_u8 = bits[:usable].astype(np.uint8)
+        byte_matrix = bits_u8.reshape(-1, 8)
+        return bytes((byte_matrix @ _PACK_WEIGHTS).astype(np.uint8))
+
+    @staticmethod
+    def _compute_byte_entropy(data: bytes) -> float:
+        """Compute Shannon entropy (bits) of a byte sequence.  Max = 8.0."""
+        if not data:
+            return 0.0
+        arr = np.frombuffer(data, dtype=np.uint8)
+        counts = np.bincount(arr, minlength=256).astype(np.float64)
+        total = counts.sum()
+        if total == 0:
+            return 0.0
+        probs = counts / total
+        probs = probs[probs > 0]
+        return -float(np.sum(probs * np.log2(probs)))
+
+    @staticmethod
+    def _detect_length_header(raw: bytes) -> Optional[bytes]:
+        """Check if the first 4 bytes encode a big-endian or little-endian
+        payload length, and if so return exactly that many bytes.
+
+        Many stego tools (OpenStego, Steghide, custom CTF tools) embed
+        a 32-bit integer before the actual payload.
+
+        Returns None if no valid length header is detected.
+        """
+        if len(raw) < 8:  # need at least 4 bytes header + some payload
+            return None
+
+        header_bytes = raw[:4]
+
+        # Try big-endian then little-endian
+        for fmt in (">I", "<I"):
+            try:
+                length = struct.unpack(fmt, header_bytes)[0]
+            except struct.error:
+                continue
+
+            # Sanity: length must be positive, fit in remaining data,
+            # and not be absurdly large
+            if 1 <= length <= min(len(raw) - 4, _MAX_PAYLOAD_LENGTH):
+                payload = raw[4:4 + length]
+                # Quick validation: the payload should have some structure
+                # (not pure null or pure 0xFF)
+                unique_bytes = len(set(payload[:64]))
+                if unique_bytes >= 2:
+                    return payload
+
+        # Also try 32-bit length in *bits* (some tools encode bit-count)
+        for fmt in (">I", "<I"):
+            try:
+                length_bits = struct.unpack(fmt, header_bytes)[0]
+            except struct.error:
+                continue
+            if length_bits % 8 != 0:
+                continue
+            length = length_bits // 8
+            if 1 <= length <= min(len(raw) - 4, _MAX_PAYLOAD_LENGTH):
+                payload = raw[4:4 + length]
+                unique_bytes = len(set(payload[:64]))
+                if unique_bytes >= 2:
+                    return payload
+
+        return None
+
+    @staticmethod
+    def _detect_end_of_data(raw: bytes) -> Optional[bytes]:
+        """Detect end-of-payload markers and truncate data accordingly.
+
+        Checks for:
+        - Null terminator (first \\x00 in the stream)
+        - zlib/deflate compressed blocks (78 9C, 78 01, 78 DA headers)
+        - Run of 4+ consecutive null bytes as end-of-message marker
+
+        Returns the truncated payload if a marker is found, None otherwise.
+        """
+        if len(raw) < 2:
+            return None
+
+        # --- Check for zlib-compressed payload at the start ----------------
+        if raw[:2] in (b'\x78\x9c', b'\x78\x01', b'\x78\xda'):
+            try:
+                decompressed = zlib.decompress(raw)
+                if len(decompressed) > 0:
+                    return decompressed
+            except zlib.error:
+                pass
+
+        # --- Null-terminator (first occurrence of \x00) --------------------
+        # Many CTF stego tools null-terminate the message.
+        # Only use this if the text before the null looks reasonably structured.
+        null_pos = raw.find(b'\x00')
+        if 4 <= null_pos <= len(raw) - 1:
+            candidate = raw[:null_pos]
+            # Check that the candidate has some printable content
+            try:
+                text = candidate.decode('ascii', errors='ignore')
+                printable_ratio = sum(1 for c in text if c in string.printable) / max(len(text), 1)
+                if printable_ratio >= 0.7:
+                    return candidate
+            except Exception:
+                pass
+
+        # --- Run of 4+ null bytes as end marker ----------------------------
+        null_run = b'\x00\x00\x00\x00'
+        run_pos = raw.find(null_run)
+        if run_pos > 4:
+            candidate = raw[:run_pos]
+            unique = len(set(candidate[:64]))
+            if unique >= 2:
+                return candidate
+
+        return None
 
     # ------------------------------------------------------------------
-    # 1. extract_lsb_by_channel
+    # 1. extract_lsb_by_channel  (already vectorized — kept as-is)
     # ------------------------------------------------------------------
 
     def extract_lsb_by_channel(
@@ -274,12 +440,13 @@ class LSBAnalyzer:
         ch_idx = self._channel_index(channel)
         indices = self._get_ordered_pixels(order)
         channel_data = self.pixels[:, :, ch_idx]
+        # Vectorized fancy indexing — no Python loop
         ordered_values = channel_data[indices[:, 0], indices[:, 1]]
-        bits = (ordered_values >> bit) & 1
-        return self._bits_array_to_bytes(bits)
+        bits_arr = (ordered_values >> bit) & 1
+        return self._bits_array_to_bytes(bits_arr)
 
     # ------------------------------------------------------------------
-    # 2. extract_lsb_all_channels
+    # 2. extract_lsb_all_channels  (VECTORIZED — was Python loop over pixels)
     # ------------------------------------------------------------------
 
     def extract_lsb_all_channels(
@@ -293,6 +460,9 @@ class LSBAnalyzer:
         For each pixel (in the specified traversal *order*), bits are taken
         from each channel in *channel_order*, producing ``len(channel_order)``
         bits per pixel.
+
+        FULLY VECTORIZED — uses numpy fancy indexing and column stacking
+        instead of a Python loop over pixels.
 
         Parameters
         ----------
@@ -312,15 +482,24 @@ class LSBAnalyzer:
             raise ValueError(f"Bit must be 0–7, got {bit}.")
         ch_indices = [self._channel_index(c) for c in channel_order.upper()]
         indices = self._get_ordered_pixels(order)
-        all_bits: list[np.ndarray] = []
-        for row, col in indices:
-            for ci in ch_indices:
-                all_bits.append((int(self.pixels[row, col, ci]) >> bit) & 1)
-        bits_arr = np.array(all_bits, dtype=np.uint8)
+
+        row_idx = indices[:, 0]
+        col_idx = indices[:, 1]
+        n_pixels = len(row_idx)
+        n_channels = len(ch_indices)
+
+        # Extract bit from each channel for all pixels at once → (N, C) array
+        # Each column is a channel's bit values for all pixels (vectorized)
+        interleaved = np.empty((n_pixels, n_channels), dtype=np.uint8)
+        for i, ci in enumerate(ch_indices):
+            interleaved[:, i] = (self.pixels[row_idx, col_idx, ci] >> bit) & 1
+
+        # Flatten in row-major order: pixel0_ch0, pixel0_ch1, ..., pixel1_ch0, ...
+        bits_arr = interleaved.ravel()
         return self._bits_array_to_bytes(bits_arr)
 
     # ------------------------------------------------------------------
-    # 3. extract_multi_bit
+    # 3. extract_multi_bit  (VECTORIZED — was Python loop over pixels)
     # ------------------------------------------------------------------
 
     def extract_multi_bit(
@@ -334,6 +513,8 @@ class LSBAnalyzer:
         For each pixel (in *order*), for each channel (in *channels*),
         bits are read from the highest requested plane down to the lowest
         (big-endian within the group).
+
+        FULLY VECTORIZED — uses numpy broadcasting instead of Python pixel loops.
 
         Parameters
         ----------
@@ -353,19 +534,185 @@ class LSBAnalyzer:
         for b in bits_sorted:
             if not 0 <= b <= 7:
                 raise ValueError(f"Bit must be 0–7, got {b}.")
+
         ch_indices = [self._channel_index(c) for c in channels.upper()]
         indices = self._get_ordered_pixels(order)
-        all_bits: list[int] = []
-        for row, col in indices:
-            for ci in ch_indices:
-                val = int(self.pixels[row, col, ci])
-                for b in bits_sorted:
-                    all_bits.append((val >> b) & 1)
-        bits_arr = np.array(all_bits, dtype=np.uint8)
+        row_idx = indices[:, 0]
+        col_idx = indices[:, 1]
+        n_pixels = len(row_idx)
+        n_channels = len(ch_indices)
+        n_bits = len(bits_sorted)
+
+        # Build output: for each pixel, for each channel, for each bit → (N, C*B) array
+        # Total columns per pixel = n_channels * n_bits
+        cols_per_pixel = n_channels * n_bits
+        result = np.empty((n_pixels, cols_per_pixel), dtype=np.uint8)
+
+        col_out = 0
+        for ci in ch_indices:
+            # Fetch channel values for all pixels at once (vectorized)
+            vals = self.pixels[row_idx, col_idx, ci]  # shape (N,)
+            for b in bits_sorted:
+                result[:, col_out] = (vals >> b) & 1
+                col_out += 1
+
+        bits_arr = result.ravel()
         return self._bits_array_to_bytes(bits_arr)
 
     # ------------------------------------------------------------------
-    # 4. bits_to_text
+    # 4. extract_alpha_opaque_only
+    # ------------------------------------------------------------------
+
+    def extract_alpha_opaque_only(
+        self,
+        channel: str = "R",
+        bit: int = 0,
+        order: str = "row",
+    ) -> bytes:
+        """Extract LSB data only from pixels with full opacity (alpha == 255).
+
+        Many stego tools hide data only in fully-opaque pixels so that
+        transparent regions don't carry suspicious bit patterns.
+
+        Parameters
+        ----------
+        channel : str
+            Colour channel to extract from.
+        bit : int
+            Bit position (0 = LSB).
+        order : str
+            Pixel traversal order.
+
+        Returns
+        -------
+        bytes
+            Extracted raw bytes from opaque pixels only.
+        """
+        if self.num_channels < 4:
+            # No alpha channel — fall back to normal extraction
+            return self.extract_lsb_by_channel(channel=channel, bit=bit, order=order)
+
+        if not 0 <= bit <= 7:
+            raise ValueError(f"Bit must be 0–7, got {bit}.")
+
+        ch_idx = self._channel_index(channel)
+        indices = self._get_ordered_pixels(order)
+        row_idx = indices[:, 0]
+        col_idx = indices[:, 1]
+
+        # Vectorized: filter to fully-opaque pixels
+        alpha_vals = self.pixels[row_idx, col_idx, 3]
+        opaque_mask = alpha_vals == 255
+        opaque_rows = row_idx[opaque_mask]
+        opaque_cols = col_idx[opaque_mask]
+
+        if len(opaque_rows) == 0:
+            return b""
+
+        channel_vals = self.pixels[opaque_rows, opaque_cols, ch_idx]
+        bits_arr = (channel_vals >> bit) & 1
+        return self._bits_array_to_bytes(bits_arr)
+
+    # ------------------------------------------------------------------
+    # 5. analyze_palette_stego
+    # ------------------------------------------------------------------
+
+    def analyze_palette_stego(self) -> Dict[str, Any]:
+        """Detect palette-based steganography for P-mode images.
+
+        Analyses palette ordering for patterns consistent with:
+        - **EzStego**: sorts palette by luminance, hides bits by swapping
+          adjacent entries.
+        - **Gifshuffle**: encodes data in the permutation of unused palette
+          entries.
+
+        Returns
+        -------
+        dict
+            Analysis results with keys: ``is_palette``, ``palette_size``,
+            ``luminance_sorted``, ``adjacent_swaps``, ``unused_entries``,
+            ``verdict``.
+        """
+        result: Dict[str, Any] = {
+            "is_palette": self.mode in ("P", "PA"),
+            "palette_size": 0,
+            "luminance_sorted_ratio": 0.0,
+            "adjacent_swap_count": 0,
+            "unused_entry_count": 0,
+            "verdict": "not_applicable",
+        }
+
+        if self.mode not in ("P", "PA"):
+            return result
+
+        palette = self._original_image.getpalette()
+        if palette is None:
+            return result
+
+        # Palette is a flat list: [R0, G0, B0, R1, G1, B1, ...]
+        pal_array = np.array(palette, dtype=np.uint8).reshape(-1, 3)
+        n_entries = len(pal_array)
+        result["palette_size"] = n_entries
+
+        # --- Luminance analysis (EzStego sorts by luminance) ---------------
+        # ITU-R BT.601 luminance
+        luminance = (
+            0.299 * pal_array[:, 0].astype(np.float64)
+            + 0.587 * pal_array[:, 1].astype(np.float64)
+            + 0.114 * pal_array[:, 2].astype(np.float64)
+        )
+
+        # Check how close the palette is to being luminance-sorted
+        sorted_lum = np.sort(luminance)
+        if n_entries > 1:
+            # Fraction of adjacent pairs that are in sorted order
+            in_order = np.sum(np.diff(luminance) >= 0)
+            result["luminance_sorted_ratio"] = round(float(in_order / (n_entries - 1)), 4)
+        else:
+            result["luminance_sorted_ratio"] = 1.0
+
+        # --- Adjacent-swap detection (EzStego hides bits by swapping neighbors)
+        # Count pairs where luminance difference is very small (< 5) but
+        # palette index order differs from luminance order
+        lum_order = np.argsort(luminance)
+        swap_count = 0
+        if n_entries > 1:
+            lum_diffs = np.abs(np.diff(luminance[lum_order]))
+            close_pairs = np.sum(lum_diffs < 5.0)
+            # In a natural palette, close-luminance entries are random;
+            # in EzStego they're systematically adjacent.
+            swap_count = int(close_pairs)
+        result["adjacent_swap_count"] = swap_count
+
+        # --- Unused palette entries (Gifshuffle) ---------------------------
+        if self._original_image.mode in ("P", "PA"):
+            pixel_data = np.array(self._original_image, dtype=np.uint8).ravel()
+            used_indices = np.unique(pixel_data)
+            unused_count = n_entries - len(used_indices)
+            result["unused_entry_count"] = int(unused_count)
+        else:
+            result["unused_entry_count"] = 0
+
+        # --- Verdict -------------------------------------------------------
+        stego_score = 0
+        if result["luminance_sorted_ratio"] > 0.85:
+            stego_score += 2  # strongly EzStego-like
+        if result["adjacent_swap_count"] > n_entries * 0.3:
+            stego_score += 1
+        if result["unused_entry_count"] > 10:
+            stego_score += 1  # possible Gifshuffle
+
+        if stego_score >= 3:
+            result["verdict"] = "likely_palette_stego"
+        elif stego_score >= 1:
+            result["verdict"] = "suspicious"
+        else:
+            result["verdict"] = "natural"
+
+        return result
+
+    # ------------------------------------------------------------------
+    # 6. bits_to_text
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -393,11 +740,11 @@ class LSBAnalyzer:
         if keep_unprintable:
             return text
 
-        allowed = set(string.printable)
+        allowed = PRINTABLE_SET
         return "".join(ch if ch in allowed else "" for ch in text)
 
     # ------------------------------------------------------------------
-    # 5. check_lsb_randomness
+    # 7. check_lsb_randomness
     # ------------------------------------------------------------------
 
     def check_lsb_randomness(self) -> Dict[str, dict]:
@@ -438,8 +785,6 @@ class LSBAnalyzer:
             run_ratio = runs / expected_runs if expected_runs > 0 else 0.0
 
             # --- Adjacent-pair analysis ------------------------------------
-            # Count pairs of identical consecutive bits — highly ordered data
-            # produces more consecutive-same pairs than random.
             pairs_same = int(np.sum(plane[:-1] == plane[1:]))
             pairs_total = n - 1 if n > 1 else 1
             pair_ratio = pairs_same / pairs_total  # ≈0.5 for random
@@ -448,11 +793,11 @@ class LSBAnalyzer:
             usable = n - (n % 8)
             entropy = 0.0
             if usable >= 8:
-                byte_vals = np.packbits(plane[:usable])
+                byte_vals = np.packbits(plane[:usable].astype(np.uint8))
                 counts = np.bincount(byte_vals, minlength=256).astype(np.float64)
                 probs = counts / counts.sum()
                 probs = probs[probs > 0]
-                entropy = -float(np.sum(probs * np.log2(probs)))  # max = 8.0
+                entropy = -float(np.sum(probs * np.log2(probs)))
 
             # --- Verdict ---------------------------------------------------
             stego_score = 0
@@ -487,7 +832,7 @@ class LSBAnalyzer:
         return results
 
     # ------------------------------------------------------------------
-    # 6. extract_lsb_image
+    # 8. extract_lsb_image
     # ------------------------------------------------------------------
 
     def extract_lsb_image(self, channel: str = "R", bit: int = 0) -> Path:
@@ -520,7 +865,7 @@ class LSBAnalyzer:
         return out_path
 
     # ------------------------------------------------------------------
-    # 7. extract_by_pixel_order
+    # 9. extract_by_pixel_order
     # ------------------------------------------------------------------
 
     def extract_by_pixel_order(
@@ -548,122 +893,7 @@ class LSBAnalyzer:
         return self.extract_lsb_by_channel(channel=channel, bit=bit, order=order)
 
     # ------------------------------------------------------------------
-    # 8. try_all_combinations
-    # ------------------------------------------------------------------
-
-    def try_all_combinations(
-        self,
-        max_bit: int = 3,
-        text_preview_len: int = 256,
-        readability_threshold: float = 0.65,
-    ) -> List[Dict]:
-        """Brute-force ALL reasonable LSB extraction combinations.
-
-        This is the workhorse method for CTF solving.  It tries:
-
-        1. Each channel (R, G, B) × bits 0–*max_bit* × row/column order.
-        2. All 6 channel-interleaving orderings × bits 0–*max_bit*.
-        3. Special traversal orders (zigzag, spiral, hilbert) × each channel × bit 0.
-
-        Every extraction is checked for readable text and CTF flag patterns.
-        Only extractions that pass the readability test **or** contain a flag
-        are returned.
-
-        Parameters
-        ----------
-        max_bit : int
-            Highest bit plane to test (inclusive). Default 3.
-        text_preview_len : int
-            Max characters to include in the preview.
-        readability_threshold : float
-            Minimum printable ratio to count as *readable*.
-
-        Returns
-        -------
-        list of dict
-            Each dict contains ``method``, ``params``, ``preview``, ``readable``,
-            ``flags``, ``raw_length``.
-        """
-        hits: List[Dict] = []
-        channel_names = ["R", "G", "B"][: min(self.num_channels, 3)]
-
-        def _evaluate(raw: bytes, method: str, params: dict) -> None:
-            if not raw:
-                return
-            text = self.bits_to_text(raw)
-            # Quick length sanity — skip completely empty extractions
-            stripped = text.strip("\x00").strip()
-            if len(stripped) < 4:
-                return
-            readable = self._is_readable(text, threshold=readability_threshold)
-            flags = self._contains_flag(text)
-            if readable or flags:
-                hits.append({
-                    "method": method,
-                    "params": params,
-                    "preview": text[:text_preview_len],
-                    "readable": readable,
-                    "flags": flags,
-                    "raw_length": len(raw),
-                })
-
-        # --- 1. Single channel, per bit, row/column -------------------------
-        for ch in channel_names:
-            for bit in range(max_bit + 1):
-                for order in ("row", "column"):
-                    try:
-                        raw = self.extract_lsb_by_channel(channel=ch, bit=bit, order=order)
-                        _evaluate(raw, "single_channel", {"channel": ch, "bit": bit, "order": order})
-                    except Exception as exc:
-                        logger.debug("Skipping %s bit%d %s: %s", ch, bit, order, exc)
-
-        # --- 2. Interleaved channels, all orderings -------------------------
-        for co in CHANNEL_ORDERINGS:
-            # Only try orderings whose channels are all available
-            if any(CHANNEL_MAP.get(c, 99) >= self.num_channels for c in co):
-                continue
-            for bit in range(max_bit + 1):
-                for order in ("row", "column"):
-                    try:
-                        raw = self.extract_lsb_all_channels(bit=bit, channel_order=co, order=order)
-                        _evaluate(raw, "interleaved", {"channel_order": co, "bit": bit, "order": order})
-                    except Exception as exc:
-                        logger.debug("Skipping interleaved %s bit%d: %s", co, bit, exc)
-
-        # --- 3. Multi-bit (bits 0+1, 0+1+2) per channel --------------------
-        for ch in channel_names:
-            for bit_combo in ([0, 1], [0, 1, 2]):
-                for order in ("row", "column"):
-                    try:
-                        raw = self.extract_multi_bit(channels=ch, bits=bit_combo, order=order)
-                        _evaluate(raw, "multi_bit", {"channels": ch, "bits": bit_combo, "order": order})
-                    except Exception as exc:
-                        logger.debug("Skipping multi-bit %s %s: %s", ch, bit_combo, exc)
-
-        # --- 4. Special traversal orders (bit 0 only to avoid explosion) ----
-        for pord in ("zigzag", "spiral", "hilbert"):
-            for ch in channel_names:
-                try:
-                    raw = self.extract_by_pixel_order(order=pord, channel=ch, bit=0)
-                    _evaluate(raw, "pixel_order", {"order": pord, "channel": ch, "bit": 0})
-                except Exception as exc:
-                    logger.debug("Skipping %s %s: %s", pord, ch, exc)
-
-        # De-duplicate by preview content (same data can appear via different params)
-        seen_previews: set = set()
-        unique_hits: List[Dict] = []
-        for h in hits:
-            key = h["preview"][:64]
-            if key not in seen_previews:
-                seen_previews.add(key)
-                unique_hits.append(h)
-
-        # Sort: flag hits first, then by readability ratio
-        unique_hits.sort(key=lambda h: (not h["flags"], not h["readable"]))
-        return unique_hits
-
-    # ------------------------------------------------------------------
-    # 9. _is_readable
+    # 10. _is_readable
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -683,13 +913,12 @@ class LSBAnalyzer:
         """
         if not text:
             return False
-        # Consider only the first 1 KiB — large blobs slow things down
         sample = text[:1024]
         printable_count = sum(1 for ch in sample if ch in PRINTABLE_SET)
         return (printable_count / len(sample)) >= threshold
 
     # ------------------------------------------------------------------
-    # 10. _contains_flag
+    # 11. _contains_flag
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -712,10 +941,222 @@ class LSBAnalyzer:
         return found
 
     # ------------------------------------------------------------------
-    # 11. analyze  — top-level orchestrator
+    # 12. _evaluate_extraction (smart payload analysis)
     # ------------------------------------------------------------------
 
-    def analyze(self) -> Dict:
+    def _evaluate_extraction(
+        self,
+        raw: bytes,
+        method: str,
+        params: Dict[str, Any],
+        text_preview_len: int = 256,
+        readability_threshold: float = 0.65,
+    ) -> Optional[Dict[str, Any]]:
+        """Evaluate a raw extraction for readability, flags, and payload markers.
+
+        Applies in order:
+        1. Length-header detection (32-bit payload prefix)
+        2. End-of-data marker detection
+        3. Early stopping if entropy > 7.9 (random noise)
+        4. Readability test and flag pattern matching
+
+        Returns a hit dict or None if the extraction is uninteresting.
+        """
+        if not raw:
+            return None
+
+        effective_raw = raw
+        payload_source = "raw"
+
+        # --- 1. Length header detection ------------------------------------
+        header_payload = self._detect_length_header(raw)
+        if header_payload is not None:
+            effective_raw = header_payload
+            payload_source = "length_header"
+            logger.debug("Length header detected: %d bytes payload", len(header_payload))
+
+        # --- 2. End-of-data marker detection -------------------------------
+        if payload_source == "raw":
+            eod_payload = self._detect_end_of_data(raw)
+            if eod_payload is not None:
+                effective_raw = eod_payload
+                payload_source = "eod_marker"
+
+        # --- 3. Early stopping on high entropy -----------------------------
+        # Only check the first 512 bytes to keep this fast
+        sample = effective_raw[:512]
+        if len(sample) >= 32:
+            entropy = self._compute_byte_entropy(sample)
+            if entropy > _NOISE_ENTROPY_THRESHOLD:
+                # Check for flags first — encrypted flags could be high entropy
+                text_full = self.bits_to_text(effective_raw)
+                flags = self._contains_flag(text_full)
+                if not flags:
+                    return None  # noise, skip
+
+        # --- 4. Text analysis ----------------------------------------------
+        text = self.bits_to_text(effective_raw)
+        stripped = text.strip("\x00").strip()
+        if len(stripped) < 4:
+            return None
+
+        readable = self._is_readable(text, threshold=readability_threshold)
+        flags = self._contains_flag(text)
+
+        if readable or flags:
+            return {
+                "method": method,
+                "params": params,
+                "preview": text[:text_preview_len],
+                "readable": readable,
+                "flags": flags,
+                "raw_length": len(effective_raw),
+                "payload_source": payload_source,
+                # For scanner.py compatibility
+                "channel_key": self._build_channel_key(method, params),
+                "text_preview": text[:100],
+            }
+
+        return None
+
+    @staticmethod
+    def _build_channel_key(method: str, params: Dict[str, Any]) -> str:
+        """Build a human-readable key describing the extraction method/params."""
+        if method == "single_channel":
+            return f"{params.get('channel', '?')}-bit{params.get('bit', 0)}-{params.get('order', 'row')}"
+        elif method == "interleaved":
+            return f"{params.get('channel_order', '?')}-bit{params.get('bit', 0)}-{params.get('order', 'row')}"
+        elif method == "multi_bit":
+            return f"{params.get('channels', '?')}-bits{params.get('bits', [])}-{params.get('order', 'row')}"
+        elif method == "pixel_order":
+            return f"{params.get('channel', '?')}-bit{params.get('bit', 0)}-{params.get('order', '?')}"
+        elif method == "alpha_opaque":
+            return f"alpha-{params.get('channel', '?')}-bit{params.get('bit', 0)}"
+        else:
+            return method
+
+    # ------------------------------------------------------------------
+    # 13. try_all_combinations
+    # ------------------------------------------------------------------
+
+    def try_all_combinations(
+        self,
+        max_bit: int = 3,
+        text_preview_len: int = 256,
+        readability_threshold: float = 0.65,
+    ) -> List[Dict[str, Any]]:
+        """Brute-force ALL reasonable LSB extraction combinations.
+
+        This is the workhorse method for CTF solving.  It tries:
+
+        1. Each channel (R, G, B) × bits 0–*max_bit* × row/column order.
+        2. All 6 channel-interleaving orderings × bits 0–*max_bit*.
+        3. Multi-bit extraction (bits 0+1, 0+1+2) per channel.
+        4. Special traversal orders (zigzag, spiral, hilbert) × each channel × bit 0.
+        5. Alpha-channel-specific attacks (RGBA images only).
+
+        Every extraction is checked for readable text, CTF flag patterns,
+        length headers, end-of-data markers, and entropy.
+
+        Only extractions that pass the readability test **or** contain a flag
+        are returned.
+
+        Parameters
+        ----------
+        max_bit : int
+            Highest bit plane to test (inclusive). Default 3.
+        text_preview_len : int
+            Max characters to include in the preview.
+        readability_threshold : float
+            Minimum printable ratio to count as *readable*.
+
+        Returns
+        -------
+        list of dict
+            Each dict contains ``method``, ``params``, ``preview``, ``readable``,
+            ``flags``, ``raw_length``, ``payload_source``, ``channel_key``,
+            ``text_preview``.
+        """
+        hits: List[Dict[str, Any]] = []
+        channel_names = ["R", "G", "B"][: min(self.num_channels, 3)]
+
+        def _try(raw: bytes, method: str, params: Dict[str, Any]) -> None:
+            result = self._evaluate_extraction(
+                raw, method, params, text_preview_len, readability_threshold,
+            )
+            if result is not None:
+                hits.append(result)
+
+        # --- 1. Single channel, per bit, row/column -------------------------
+        for ch in channel_names:
+            for bit in range(max_bit + 1):
+                for order in ("row", "column"):
+                    try:
+                        raw = self.extract_lsb_by_channel(channel=ch, bit=bit, order=order)
+                        _try(raw, "single_channel", {"channel": ch, "bit": bit, "order": order})
+                    except Exception as exc:
+                        logger.debug("Skipping %s bit%d %s: %s", ch, bit, order, exc)
+
+        # --- 2. Interleaved channels, all orderings -------------------------
+        for co in CHANNEL_ORDERINGS:
+            if any(CHANNEL_MAP.get(c, 99) >= self.num_channels for c in co):
+                continue
+            for bit in range(max_bit + 1):
+                for order in ("row", "column"):
+                    try:
+                        raw = self.extract_lsb_all_channels(bit=bit, channel_order=co, order=order)
+                        _try(raw, "interleaved", {"channel_order": co, "bit": bit, "order": order})
+                    except Exception as exc:
+                        logger.debug("Skipping interleaved %s bit%d: %s", co, bit, exc)
+
+        # --- 3. Multi-bit (bits 0+1, 0+1+2) per channel --------------------
+        for ch in channel_names:
+            for bit_combo in ([0, 1], [0, 1, 2]):
+                for order in ("row", "column"):
+                    try:
+                        raw = self.extract_multi_bit(channels=ch, bits=bit_combo, order=order)
+                        _try(raw, "multi_bit", {"channels": ch, "bits": bit_combo, "order": order})
+                    except Exception as exc:
+                        logger.debug("Skipping multi-bit %s %s: %s", ch, bit_combo, exc)
+
+        # --- 4. Special traversal orders (bit 0 only to avoid explosion) ----
+        for pord in ("zigzag", "spiral", "hilbert"):
+            for ch in channel_names:
+                try:
+                    raw = self.extract_by_pixel_order(order=pord, channel=ch, bit=0)
+                    _try(raw, "pixel_order", {"order": pord, "channel": ch, "bit": 0})
+                except Exception as exc:
+                    logger.debug("Skipping %s %s: %s", pord, ch, exc)
+
+        # --- 5. Alpha-channel-specific attacks (RGBA only) ------------------
+        if self.num_channels >= 4:
+            for ch in channel_names:
+                for bit in range(min(max_bit + 1, 2)):  # bits 0-1 only
+                    try:
+                        raw = self.extract_alpha_opaque_only(channel=ch, bit=bit, order="row")
+                        _try(raw, "alpha_opaque", {"channel": ch, "bit": bit, "order": "row"})
+                    except Exception as exc:
+                        logger.debug("Skipping alpha-opaque %s bit%d: %s", ch, bit, exc)
+
+        # --- De-duplicate by hash of full raw bytes -------------------------
+        seen_hashes: set = set()
+        unique_hits: List[Dict[str, Any]] = []
+        for h in hits:
+            # Hash the preview bytes for robust dedup (full payload may be huge)
+            key = hashlib.sha256(h["preview"].encode("utf-8", errors="replace")).hexdigest()
+            if key not in seen_hashes:
+                seen_hashes.add(key)
+                unique_hits.append(h)
+
+        # Sort: flag hits first, then by readability ratio
+        unique_hits.sort(key=lambda h: (not h["flags"], not h["readable"]))
+        return unique_hits
+
+    # ------------------------------------------------------------------
+    # 14. analyze  — top-level orchestrator
+    # ------------------------------------------------------------------
+
+    def analyze(self) -> Dict[str, Any]:
         """Run the full LSB analysis pipeline and return a structured report.
 
         Returns
@@ -725,11 +1166,15 @@ class LSBAnalyzer:
 
             - **image_info**: basic image metadata.
             - **lsb_randomness**: per-channel statistical analysis.
-            - **extractions**: all successful text / flag extractions.
+            - **successful_extractions**: all successful text / flag extractions
+              (each with ``channel_key`` and ``text_preview`` for scanner.py).
             - **flags_found**: deduplicated list of all flag strings.
+            - **payload_detected**: bool — True if any readable payload was found.
+            - **extraction_summary**: high-level summary string.
             - **bit_plane_images**: paths to generated bit-plane PNGs.
+            - **palette_analysis**: palette stego results (P-mode images only).
         """
-        report: Dict = {
+        report: Dict[str, Any] = {
             "image_info": {
                 "filepath": str(self.filepath),
                 "original_mode": self.mode,
@@ -739,9 +1184,14 @@ class LSBAnalyzer:
                 "num_channels": self.num_channels,
             },
             "lsb_randomness": {},
-            "extractions": [],
+            "successful_extractions": [],
             "flags_found": [],
+            "payload_detected": False,
+            "extraction_summary": "",
             "bit_plane_images": [],
+            "palette_analysis": {},
+            # Legacy key for any code still referencing "extractions"
+            "extractions": [],
         }
 
         # --- Statistical analysis -----------------------------------------
@@ -751,6 +1201,15 @@ class LSBAnalyzer:
         except Exception as exc:
             logger.error("Randomness check failed: %s", exc)
             report["lsb_randomness"] = {"error": str(exc)}
+
+        # --- Palette stego analysis (P-mode images) ------------------------
+        if self.mode in ("P", "PA"):
+            logger.info("Running palette stego analysis …")
+            try:
+                report["palette_analysis"] = self.analyze_palette_stego()
+            except Exception as exc:
+                logger.warning("Palette analysis failed: %s", exc)
+                report["palette_analysis"] = {"error": str(exc)}
 
         # --- Bit-plane images (bits 0–1 for R, G, B) ----------------------
         channel_names = ["R", "G", "B"][: min(self.num_channels, 3)]
@@ -766,23 +1225,41 @@ class LSBAnalyzer:
         logger.info("Trying all LSB combinations …")
         try:
             extractions = self.try_all_combinations()
+            report["successful_extractions"] = extractions
+            # Legacy alias
             report["extractions"] = extractions
         except Exception as exc:
             logger.error("Combination search failed: %s", exc)
-            report["extractions"] = [{"error": str(exc)}]
+            report["successful_extractions"] = [{"error": str(exc)}]
+            report["extractions"] = report["successful_extractions"]
 
         # --- Collect all unique flags from extractions ----------------------
         all_flags: List[str] = []
-        for ext in report["extractions"]:
+        for ext in report["successful_extractions"]:
             for f in ext.get("flags", []):
                 if f not in all_flags:
                     all_flags.append(f)
         report["flags_found"] = all_flags
 
-        if all_flags:
+        # --- payload_detected and extraction_summary -----------------------
+        n_extractions = len(report["successful_extractions"])
+        n_flags = len(all_flags)
+        report["payload_detected"] = n_extractions > 0
+
+        if n_flags > 0:
+            report["extraction_summary"] = (
+                f"🚩 {n_flags} flag(s) found across {n_extractions} extraction(s): "
+                + ", ".join(all_flags)
+            )
             logger.info("🚩  FLAGS FOUND: %s", all_flags)
+        elif n_extractions > 0:
+            report["extraction_summary"] = (
+                f"{n_extractions} readable extraction(s) found (no flags detected)."
+            )
+            logger.info("Readable extractions: %d (no flags).", n_extractions)
         else:
-            logger.info("No flags found (text extractions: %d).", len(report["extractions"]))
+            report["extraction_summary"] = "No readable payloads or flags detected."
+            logger.info("No flags or readable data found.")
 
         return report
 

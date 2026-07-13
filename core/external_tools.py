@@ -22,8 +22,9 @@ import platform
 import re
 import string
 import logging
+import time
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any, Set, Tuple
 
 logger = logging.getLogger("stegxtract.external_tools")
 
@@ -44,8 +45,8 @@ DEFAULT_ROCKYOU_PATHS: List[str] = [
     "/opt/wordlists/rockyou.txt",
 ]
 
-# Tools that are Linux-only (Ruby gems, apt packages, etc.)
-LINUX_ONLY_TOOLS = {"zsteg", "stegoveritas", "stegcracker", "foremost", "openstego"}
+# Tools that are Linux-only (Ruby gems, apt packages, Go binaries, etc.)
+LINUX_ONLY_TOOLS = {"zsteg", "stegoveritas", "stegcracker", "foremost", "openstego", "jsteg"}
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -58,10 +59,15 @@ def _is_windows() -> bool:
 
 
 def _locate_rockyou() -> Optional[str]:
-    """Try to find rockyou.txt in common locations."""
+    """Try to find rockyou.txt in common locations, fall back to built-in wordlist."""
     for p in DEFAULT_ROCKYOU_PATHS:
         if os.path.isfile(p):
             return p
+    # Fallback: built-in common passwords wordlist shipped with StegXtract
+    builtin = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "wordlists", "common.txt")
+    if os.path.isfile(builtin):
+        return builtin
     return None
 
 
@@ -102,6 +108,7 @@ class ExternalToolsRunner:
         self._errors: List[Dict[str, str]] = []
         self._skipped: List[Dict[str, str]] = []
         self._ran: List[str] = []
+        self._ran_set: Set[str] = set()  # deduplication guard
 
         if not os.path.isfile(self.filepath):
             raise FileNotFoundError(f"Input file not found: {self.filepath}")
@@ -332,7 +339,9 @@ class ExternalToolsRunner:
                 f"No data extracted after trying {result['tried_passwords']} passwords."
             )
 
-        self._ran.append(tool)
+        if tool not in self._ran_set:
+            self._ran.append(tool)
+            self._ran_set.add(tool)
         self.results[tool] = result
         return result
 
@@ -494,6 +503,9 @@ class ExternalToolsRunner:
     def run_outguess(self) -> Dict[str, Any]:
         """Run ``outguess -r`` to recover hidden data.
 
+        First attempts keyless extraction, then brute-forces with common
+        passwords via ``outguess -k <password> -r``.
+
         Returns
         -------
         dict
@@ -504,27 +516,60 @@ class ExternalToolsRunner:
             return self._skip(tool, "outguess not found in PATH")
 
         out_dir = self._make_tool_dir(tool)
-        out_file = os.path.join(out_dir, "outguess_extracted")
         result: Dict[str, Any] = {
             "tool": tool,
             "status": "ran",
             "extracted_file": None,
+            "successful_password": None,
+            "tried_passwords": 0,
             "findings": [],
             "errors": [],
         }
 
+        # --- 1) Keyless extraction first ---
+        out_file = os.path.join(out_dir, "outguess_extracted")
         cmd = ["outguess", "-r", self.filepath, out_file]
         run = self._run_command(cmd, timeout=60)
 
         if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
             result["extracted_file"] = out_file
-            result["findings"].append(f"Extracted hidden data → {out_file}")
-        else:
-            result["findings"].append("outguess did not extract any data.")
+            result["findings"].append(f"Extracted hidden data (no key) → {out_file}")
+            if tool not in self._ran_set:
+                self._ran.append(tool)
+                self._ran_set.add(tool)
+            self.results[tool] = result
+            return result
+
+        # --- 2) Brute-force with common passwords via -k flag ---
+        passwords_to_try: List[str] = list(COMMON_PASSWORDS)
+        # Skip empty string — already covered by keyless attempt
+        passwords_to_try = [pw for pw in passwords_to_try if pw]
+
+        for pw in passwords_to_try:
+            result["tried_passwords"] += 1
+            pw_out = os.path.join(out_dir, f"outguess_pw_{result['tried_passwords']}")
+            cmd = ["outguess", "-k", pw, "-r", self.filepath, pw_out]
+            run = self._run_command(cmd, timeout=30)
+
+            if os.path.isfile(pw_out) and os.path.getsize(pw_out) > 0:
+                result["extracted_file"] = pw_out
+                result["successful_password"] = pw
+                result["findings"].append(
+                    f"Extracted hidden data with key '{pw}' → {pw_out}"
+                )
+                break
+
+        if not result["extracted_file"]:
+            result["findings"].append(
+                f"outguess did not extract any data after {result['tried_passwords']} "
+                "password attempt(s) + keyless."
+            )
             if run["error"]:
                 result["errors"].append(run["error"])
 
-        self._ran.append(tool)
+        if tool not in self._ran_set:
+            self._ran.append(tool)
+            self._ran_set.add(tool)
         self.results[tool] = result
         return result
 
@@ -580,7 +625,6 @@ class ExternalToolsRunner:
         out_dir = self._make_tool_dir(tool)
         # foremost refuses to write into an existing non-empty dir, so use a
         # timestamped sub-folder.
-        import time
         carved_dir = os.path.join(out_dir, f"carved_{int(time.time())}")
 
         result: Dict[str, Any] = {
@@ -838,7 +882,7 @@ class ExternalToolsRunner:
         combined = run["stdout"] + run["stderr"]
 
         # Parse output for cracked password
-        pw_match = re.search(r"(?:password|passphrase)\s*[=:]\s*[\"']?(\S+)", combined, re.IGNORECASE)
+        pw_match = re.search(r"(?:password|passphrase)\s*[=:]\s*[\"']?(.+?)\s*[\"']?\s*$", combined, re.IGNORECASE | re.MULTILINE)
         if pw_match:
             result["cracked_passphrase"] = pw_match.group(1).strip("\"'")
             result["findings"].append(f"Cracked passphrase: {result['cracked_passphrase']}")
@@ -867,6 +911,9 @@ class ExternalToolsRunner:
     def run_openstego(self) -> Dict[str, Any]:
         """Run ``openstego extract`` to recover hidden data.
 
+        First attempts passwordless extraction, then brute-forces with
+        common passwords via ``--password``.
+
         Returns
         -------
         dict
@@ -877,27 +924,63 @@ class ExternalToolsRunner:
             return self._skip(tool, "openstego not found in PATH")
 
         out_dir = self._make_tool_dir(tool)
-        out_file = os.path.join(out_dir, "openstego_extracted")
         result: Dict[str, Any] = {
             "tool": tool,
             "status": "ran",
             "extracted_file": None,
+            "successful_password": None,
+            "tried_passwords": 0,
             "findings": [],
             "errors": [],
         }
 
+        # --- 1) Passwordless extraction first ---
+        out_file = os.path.join(out_dir, "openstego_extracted")
         cmd = ["openstego", "extract", "-sf", self.filepath, "-xf", out_file]
         run = self._run_command(cmd, timeout=60)
 
         if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
             result["extracted_file"] = out_file
-            result["findings"].append(f"Extracted hidden data → {out_file}")
-        else:
-            result["findings"].append("openstego did not extract any data.")
+            result["findings"].append(f"Extracted hidden data (no password) → {out_file}")
+            if tool not in self._ran_set:
+                self._ran.append(tool)
+                self._ran_set.add(tool)
+            self.results[tool] = result
+            return result
+
+        # --- 2) Brute-force with common passwords ---
+        passwords_to_try = [pw for pw in COMMON_PASSWORDS if pw]
+
+        for pw in passwords_to_try:
+            result["tried_passwords"] += 1
+            pw_out = os.path.join(out_dir, f"openstego_pw_{result['tried_passwords']}")
+            cmd = [
+                "openstego", "extract",
+                "-sf", self.filepath,
+                "-xf", pw_out,
+                "--password", pw,
+            ]
+            run = self._run_command(cmd, timeout=30)
+
+            if os.path.isfile(pw_out) and os.path.getsize(pw_out) > 0:
+                result["extracted_file"] = pw_out
+                result["successful_password"] = pw
+                result["findings"].append(
+                    f"Extracted hidden data with password '{pw}' → {pw_out}"
+                )
+                break
+
+        if not result["extracted_file"]:
+            result["findings"].append(
+                f"openstego did not extract any data after {result['tried_passwords']} "
+                "password attempt(s) + passwordless."
+            )
             if run["error"]:
                 result["errors"].append(run["error"])
 
-        self._ran.append(tool)
+        if tool not in self._ran_set:
+            self._ran.append(tool)
+            self._ran_set.add(tool)
         self.results[tool] = result
         return result
 
@@ -1131,7 +1214,10 @@ class ExternalToolsRunner:
         # --- Generic extraction / carving ---
         self.run_binwalk()
         self.run_foremost()
-        self.run_outguess()
+
+        # outguess only supports JPEG
+        if ext in (".jpg", ".jpeg"):
+            self.run_outguess()
 
         logger.info("=== ExternalToolsRunner: run_all() complete ===")
         logger.info("Ran: %s", self._ran)

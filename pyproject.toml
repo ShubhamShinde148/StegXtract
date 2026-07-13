@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stegxtract"
+version = "2.0.0"
+description = "Ultimate Steganography CTF Forensics Toolkit - A-to-Z comprehensive image & audio analysis"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.8"
+authors = [
+    {name = "Shubham Shinde"},
+]
+keywords = [
+    "steganography",
+    "ctf",
+    "forensics",
+    "security",
+    "image-analysis",
+    "audio-analysis",
+    "lsb",
+    "steganalysis",
+    "digital-forensics",
+    "cybersecurity",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Security :: Cryptography",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Multimedia :: Sound/Audio :: Analysis",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "Pillow>=10.0.0",
+    "numpy>=1.24.0",
+    "scipy>=1.10.0",
+    "fpdf2>=2.7.0",
+    "colorama>=0.4.6",
+    "matplotlib>=3.5.0",
+]
+
+[project.optional-dependencies]
+full = [
+    "matplotlib>=3.5.0",
+]
+
+[project.scripts]
+stegxtract = "stegxtract:main"
+
+[project.urls]
+Homepage = "https://github.com/ShubhamShinde148/StegXtract"
+Repository = "https://github.com/ShubhamShinde148/StegXtract"
+"Bug Tracker" = "https://github.com/ShubhamShinde148/StegXtract/issues"
+
+[tool.setuptools]
+py-modules = ["stegxtract"]
+
+[tool.setuptools.packages.find]
+where = ["."]

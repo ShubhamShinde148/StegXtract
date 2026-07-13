@@ -1,14 +1,30 @@
 """
-Markdown Report Generator for StegXtract.
-Compiles analysis results into a professional Markdown forensic report.
+StegXtract v2.0 — Professional Markdown Report Generator
+=========================================================
+
+Compiles all scan results into a comprehensive forensic report with:
+- Executive summary + threat verdict
+- File integrity & hashes
+- Metadata analysis (EXIF, GPS, XMP, IPTC, ICC)
+- Strings & flag detections
+- Hex / trailer analysis
+- Format-specific findings (PNG chunks, JPEG markers, GIF frames)
+- LSB analysis with randomness stats
+- Statistical analysis (Chi-Square, RS, SPA)
+- Visual analysis (references to generated images)
+- Embedded file carving results
+- Encoding detection results
+- External tools results
+- Severity-coded findings throughout
 """
 
 import os
 import datetime
-from typing import Dict, Any
+from typing import Any, Dict, List
+
 
 class MarkdownReportGenerator:
-    """Generates a detailed markdown report of all steganography scan findings."""
+    """Generates a professional Markdown forensic report from scan results."""
 
     def __init__(self, scan_results: Dict[str, Any], image_path: str, output_dir: str = "output"):
         self.results = scan_results
@@ -17,193 +33,588 @@ class MarkdownReportGenerator:
         self.output_dir = output_dir
 
     def generate(self) -> str:
-        """Create the markdown report and return its path."""
-        report_path = os.path.join(self.output_dir, f"report_{os.path.splitext(self.filename)[0]}.md")
-        
-        # Calculate summary numbers
-        findings_critical = []
-        findings_high = []
-        findings_medium = []
+        """Create the markdown report and return its file path."""
+        report_path = os.path.join(
+            self.output_dir, f"report_{os.path.splitext(self.filename)[0]}.md"
+        )
+        md = self._build_report()
+        with open(report_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(md))
+        return report_path
 
-        # Parse results to pull out key findings
+    # ------------------------------------------------------------------ #
+    #  Helper to safely get nested dict values                            #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _g(d: Any, *keys, default=None):
+        """Nested dict access: _g(d, 'a', 'b') == d['a']['b']."""
+        for k in keys:
+            if isinstance(d, dict):
+                d = d.get(k, default)
+            else:
+                return default
+        return d
+
+    # ------------------------------------------------------------------ #
+    #  Main report builder                                                #
+    # ------------------------------------------------------------------ #
+
+    def _build_report(self) -> List[str]:
+        md: List[str] = []
+
         fa = self.results.get("file_analysis", {})
-        if fa.get("extension_mismatch", {}).get("mismatch"):
-            findings_high.append("Extension mismatch: Magic bytes suggest different format than file suffix.")
-        if fa.get("trailer_analysis", {}).get("has_appended_data"):
-            findings_high.append(f"Appended data: {fa['trailer_analysis']['appended_bytes_count']} bytes found at the end of the file.")
-            
+        meta = self.results.get("metadata_analysis", {})
         sa = self.results.get("strings_analysis", {})
-        if sa.get("flags_found"):
-            for f in sa["flags_found"]:
-                findings_critical.append(f"CTF Flag found in strings: {f}")
-        if sa.get("base64_strings"):
-            for b in sa["base64_strings"]:
-                findings_medium.append(f"Base64 string decoded: '{b['encoded']}' -> '{b['decoded']}'")
-
+        ha = self.results.get("hex_analysis", {})
+        fs = self.results.get("format_specific", {})
         lsb = self.results.get("lsb_analysis", {})
-        if lsb.get("flags_found"):
-            for f in lsb["flags_found"]:
-                findings_critical.append(f"CTF Flag found in LSB bytes: {f}")
-        if lsb.get("successful_extractions"):
-            for ext in lsb["successful_extractions"]:
-                findings_high.append(f"Readable LSB extraction ({ext['channel_key']}): Preview: {ext['text_preview']}")
-
-        pa = self.results.get("format_specific", {})
-        if pa.get("crc_errors"):
-            for err in pa["crc_errors"]:
-                findings_high.append(f"PNG CRC Mismatch: Chunk {err['type']} at offset {err['offset']} has corrupted CRC.")
-        if pa.get("dimension_brute_force", {}).get("status") == "DIMENSIONS RECOVERED":
-            findings_critical.append(f"PNG dimensions corrected from {pa['dimension_brute_force']['original_dimensions']} to {pa['dimension_brute_force']['correct_dimensions']}.")
-
+        pix = self.results.get("pixel_analysis", {})
+        va = self.results.get("visual_analysis", {})
         ea = self.results.get("embedded_analysis", {})
-        if ea.get("extracted_files"):
-            for ex in ea["extracted_files"]:
-                findings_critical.append(f"Carved Embedded File: Type {ex['name']} ({ex['size_bytes']} bytes) -> Saved: {os.path.basename(ex['saved_path'])}")
+        enc = self.results.get("encoding_detection", {})
+        ext = self.results.get("external_tools", {})
 
-        total_findings = len(findings_critical) + len(findings_high) + len(findings_medium)
-        verdict = "🔴 STEGO DETECTED" if findings_critical else ("🟠 SUSPICIOUS" if findings_high else "🟢 CLEAN")
+        # ── Collect all findings ──────────────────────────────────────
+        findings_c, findings_h, findings_m, findings_l, findings_i = (
+            self._collect_findings(fa, sa, lsb, fs, ea, pix, meta, enc, ext)
+        )
+        total = len(findings_c) + len(findings_h) + len(findings_m) + len(findings_l) + len(findings_i)
 
-        md = []
-        md.append(f"# 🔍 StegXtract Analysis Report")
-        md.append(f"\n*Generated on: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*")
-        md.append(f"\n## 📋 Executive Summary")
-        md.append(f"| Metric | Value |")
-        md.append(f"| --- | --- |")
+        if findings_c:
+            verdict = "🔴 STEGO DETECTED — Hidden data found!"
+        elif findings_h:
+            verdict = "🟠 SUSPICIOUS — Strong steganographic indicators"
+        elif findings_m:
+            verdict = "🟡 INCONCLUSIVE — Minor anomalies detected"
+        else:
+            verdict = "🟢 CLEAN — No steganographic indicators found"
+
+        # ── Header ────────────────────────────────────────────────────
+        md.append("# 🔍 StegXtract v2.0 — Forensic Analysis Report")
+        md.append(f"\n> **Generated**: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ")
+        md.append(f"> **Target**: `{self.filename}`  ")
+        md.append(f"> **Verdict**: **{verdict}**")
+
+        # ── Table of Contents ─────────────────────────────────────────
+        md.append("\n---\n## 📑 Table of Contents\n")
+        toc = [
+            "Executive Summary", "File Integrity & Hashes", "Metadata Analysis",
+            "Strings & Flags", "Hex & Trailer Analysis", "Format-Specific Analysis",
+            "LSB Analysis", "Statistical Pixel Analysis", "Visual Analysis",
+            "Embedded Files", "Encoding Detection", "External Tools", "Audio Analysis",
+        ]
+        for i, section in enumerate(toc, 1):
+            anchor = section.lower().replace(" ", "-").replace("&", "").replace("--", "-")
+            md.append(f"{i}. [{section}](#{anchor})")
+
+        # ── 1. Executive Summary ──────────────────────────────────────
+        md.append("\n---\n## 📋 Executive Summary\n")
+        md.append("| Metric | Value |")
+        md.append("| --- | --- |")
         md.append(f"| **Target File** | `{self.filename}` |")
         md.append(f"| **Full Path** | `{self.image_path}` |")
-        md.append(f"| **File Size** | {fa.get('file_info', {}).get('size_bytes', 0)} bytes |")
+        md.append(f"| **File Size** | {self._g(fa, 'file_info', 'size_bytes', default=0):,} bytes |")
+        md.append(f"| **Magic Type** | {self._g(fa, 'magic_bytes', 'detected_type', default='Unknown')} |")
+        md.append(f"| **Shannon Entropy** | {self._g(fa, 'entropy', 'entropy', default='N/A')} |")
         md.append(f"| **Verdict** | **{verdict}** |")
-        md.append(f"| **Findings Count** | {total_findings} |")
-        
-        md.append(f"\n## 🎯 Findings & Indicators")
-        if not findings_critical and not findings_high and not findings_medium:
-            md.append("No suspicious indicators found.")
-        else:
-            for f in findings_critical:
+        md.append(f"| **Total Findings** | {total} (🔴{len(findings_c)} 🟠{len(findings_h)} 🟡{len(findings_m)} 🔵{len(findings_l)} ⚪{len(findings_i)}) |")
+
+        if total > 0:
+            md.append("\n### 🎯 Key Findings\n")
+            for f in findings_c:
                 md.append(f"- 🔴 **CRITICAL**: {f}")
-            for f in findings_high:
+            for f in findings_h:
                 md.append(f"- 🟠 **HIGH**: {f}")
-            for f in findings_medium:
+            for f in findings_m[:10]:
                 md.append(f"- 🟡 **MEDIUM**: {f}")
+            for f in findings_l[:5]:
+                md.append(f"- 🔵 **LOW**: {f}")
+            for f in findings_i[:5]:
+                md.append(f"- ⚪ **INFO**: {f}")
 
-        # File stats
-        md.append(f"\n## 📁 File Analysis")
-        md.append(f"| Hash Algorithm | Hex Digest |")
-        md.append(f"| --- | --- |")
-        md.append(f"| MD5 | `{fa.get('hashes', {}).get('md5')}` |")
-        md.append(f"| SHA-1 | `{fa.get('hashes', {}).get('sha1')}` |")
-        md.append(f"| SHA-256 | `{fa.get('hashes', {}).get('sha256')}` |")
-        
-        md.append(f"\n- **Shannon Entropy**: {fa.get('entropy', {}).get('entropy')}")
-        md.append(f"- **Detected Magic Bytes**: {fa.get('magic_bytes', {}).get('detected_type')}")
-        
-        trailer = fa.get("trailer_analysis", {})
-        md.append(f"- **EOF Trailer Check**: {trailer.get('status')} (Offset: {trailer.get('trailer_offset')})")
-        if trailer.get("has_appended_data"):
-            md.append(f"  - **Appended Data Preview (Hex)**: `{trailer.get('appended_data_preview')}`")
-
-        # Metadata
-        meta = self.results.get("metadata_analysis", {})
-        md.append(f"\n## 📊 Metadata Analysis")
-        exif = meta.get("exif_analysis", {}).get("exif", {})
-        if exif:
-            md.append("### EXIF Fields")
-            md.append("| Property | Value |")
+        # ── 2. File Integrity & Hashes ────────────────────────────────
+        md.append("\n---\n## 🔐 File Integrity & Hashes\n")
+        hashes = fa.get("hashes", {})
+        if hashes:
+            md.append("| Algorithm | Digest |")
             md.append("| --- | --- |")
-            for k, v in list(exif.items())[:20]: # Show up to 20 tags
-                md.append(f"| {k} | {v} |")
+            for algo in ("md5", "sha1", "sha256"):
+                md.append(f"| {algo.upper()} | `{hashes.get(algo, 'N/A')}` |")
+
+        # Extension mismatch
+        ext_mis = fa.get("extension_mismatch", {})
+        if ext_mis.get("mismatch"):
+            md.append(f"\n> ⚠️ **Extension Mismatch**: Detected `{ext_mis.get('detected_type')}` but extension is `{ext_mis.get('extension')}`")
+
+        # Trailer
+        trailer = fa.get("trailer", fa.get("trailer_analysis", {}))
+        if isinstance(trailer, dict):
+            md.append(f"\n- **EOF Trailer**: {trailer.get('status', 'N/A')}")
+            if trailer.get("has_appended_data"):
+                md.append(f"- **Appended Bytes**: {trailer.get('appended_bytes_count', 0):,}")
+                preview = trailer.get("appended_data_preview", "")
+                if preview:
+                    md.append(f"- **Appended Data (hex)**: `{preview[:200]}`")
+
+        # Dual headers
+        dual = fa.get("dual_headers", {})
+        if isinstance(dual, dict) and dual.get("found"):
+            md.append("\n### Dual Headers Detected\n")
+            for d in dual.get("details", []):
+                md.append(f"- **{d.get('signature')}**: {d.get('count')} occurrences at offsets {d.get('offsets', [])[:5]}")
+
+        # Polyglot
+        poly = fa.get("polyglot", {})
+        if isinstance(poly, dict) and poly.get("is_polyglot"):
+            md.append(f"\n> 🚨 **Polyglot File**: Valid as: {', '.join(poly.get('matched_formats', []))}")
+
+        # Entropy anomalies
+        anom = fa.get("entropy_anomalies", {})
+        if isinstance(anom, dict) and anom.get("anomalies_found"):
+            md.append(f"\n### Entropy Anomaly Zones\n")
+            md.append(f"Threshold: {anom.get('threshold', 'N/A')} (mean={anom.get('mean_entropy', 'N/A')}, σ={anom.get('std_entropy', 'N/A')})\n")
+            zones = anom.get("zones", [])[:10]
+            if zones:
+                md.append("| Block | Offset | Entropy | Deviation |")
+                md.append("| --- | --- | --- | --- |")
+                for z in zones:
+                    md.append(f"| {z.get('block_index')} | {z.get('offset_start')}-{z.get('offset_end')} | {z.get('entropy')} | {z.get('deviation')}σ |")
+
+        # ── 3. Metadata Analysis ──────────────────────────────────────
+        md.append("\n---\n## 📊 Metadata Analysis\n")
+        if isinstance(meta, dict) and not meta.get("error"):
+            # EXIF
+            exif = meta.get("exif", meta.get("exif_analysis", {}).get("exif", {}))
+            if isinstance(exif, dict) and exif:
+                md.append("### EXIF Data\n")
+                md.append("| Tag | Value |")
+                md.append("| --- | --- |")
+                for k, v in list(exif.items())[:25]:
+                    md.append(f"| {k} | {str(v)[:100]} |")
+
+            # GPS
+            gps = meta.get("gps", meta.get("exif_analysis", {}).get("gps", {}))
+            if isinstance(gps, dict) and "latitude" in gps:
+                md.append(f"\n### 📍 GPS Coordinates\n")
+                md.append(f"- **Latitude**: {gps['latitude']}")
+                md.append(f"- **Longitude**: {gps['longitude']}")
+                link = gps.get("google_maps_link", gps.get("maps_link", ""))
+                if link:
+                    md.append(f"- **Map**: [Open in Google Maps]({link})")
+
+            # XMP
+            xmp = meta.get("xmp", {})
+            if isinstance(xmp, dict) and xmp and not xmp.get("error"):
+                md.append("\n### XMP Metadata\n")
+                for k, v in list(xmp.items())[:15]:
+                    if k not in ("error", "status", "raw_xml"):
+                        md.append(f"- **{k}**: {str(v)[:100]}")
+
+            # Comments
+            comments = meta.get("comments", {})
+            if isinstance(comments, dict) and comments:
+                md.append("\n### Image Comments\n")
+                for k, v in comments.items():
+                    md.append(f"- **{k}**: `{str(v)[:200]}`")
+
+            # Anomalies/suspicious
+            anomalies = meta.get("anomalies", meta.get("suspicious_metadata", {}))
+            if isinstance(anomalies, dict) and (anomalies.get("suspicious") or anomalies.get("warnings")):
+                md.append("\n### ⚠️ Suspicious Metadata\n")
+                for w in anomalies.get("warnings", [])[:10]:
+                    md.append(f"- {w}")
         else:
-            md.append("No EXIF metadata fields extracted.")
+            md.append("No metadata extracted or metadata analysis failed.")
 
-        comments = meta.get("comments", {})
-        if comments:
-            md.append("\n### Comments")
-            for k, v in comments.items():
-                md.append(f"- **{k}**: `{v}`")
+        # ── 4. Strings & Flags ────────────────────────────────────────
+        md.append("\n---\n## 🔤 Strings & Flags\n")
+        md.append(f"- ASCII strings found: {sa.get('ascii_strings_count', 0)}")
+        md.append(f"- Unicode strings found: {sa.get('unicode_strings_count', 0)}")
 
-        gps = meta.get("exif_analysis", {}).get("gps", {})
-        if gps and "latitude" in gps:
-            md.append(f"\n### GPS Location Coordinates")
-            md.append(f"- Latitude: {gps['latitude']}")
-            md.append(f"- Longitude: {gps['longitude']}")
-            md.append(f"- Google Maps Link: [Open Map]({gps['google_maps_link']})")
-
-        # Strings
-        md.append(f"\n## 🔤 Strings Analysis")
-        md.append(f"- ASCII strings found: {sa.get('ascii_strings_count')}")
-        md.append(f"- Unicode strings found: {sa.get('unicode_strings_count')}")
         if sa.get("flags_found"):
-            md.append("\n### Flags Found")
+            md.append("\n### 🚩 Flags Detected\n")
             for f in sa["flags_found"]:
                 md.append(f"- `{f}`")
-        if sa.get("urls_found"):
-            md.append("\n### URLs Extracted")
-            for u in sa["urls_found"][:10]:
+        if sa.get("base64_strings"):
+            md.append("\n### Base64 Decoded\n")
+            for b in sa["base64_strings"][:10]:
+                md.append(f"- `{b.get('encoded', '')[:60]}` → `{b.get('decoded', '')[:60]}`")
+        if sa.get("urls") or sa.get("urls_found"):
+            urls = sa.get("urls", sa.get("urls_found", []))
+            md.append("\n### URLs Found\n")
+            for u in urls[:10]:
                 md.append(f"- {u}")
-        if sa.get("emails_found"):
-            md.append("\n### Emails Extracted")
-            for e in sa["emails_found"]:
-                md.append(f"- {e}")
 
-        # LSB
-        md.append(f"\n## 🧬 LSB Analysis")
+        # ── 5. Hex & Trailer ─────────────────────────────────────────
+        md.append("\n---\n## 🔢 Hex & Trailer Analysis\n")
+        if isinstance(ha, dict) and not ha.get("error"):
+            sigs = ha.get("embedded_signatures", [])
+            if sigs:
+                md.append("### Embedded Signatures Found\n")
+                md.append("| Signature | Offset | Size |")
+                md.append("| --- | --- | --- |")
+                for sig in sigs[:15]:
+                    md.append(f"| {sig.get('name', '?')} | {sig.get('offset', '?')} | {sig.get('size', 'N/A')} |")
+            else:
+                md.append("No embedded file signatures found in hex scan.")
+        else:
+            md.append("Hex analysis not available.")
+
+        # ── 6. Format-Specific ────────────────────────────────────────
+        md.append("\n---\n## 📐 Format-Specific Analysis\n")
+        if isinstance(fs, dict) and not fs.get("error"):
+            # PNG chunks
+            chunks = fs.get("chunks", [])
+            if chunks:
+                md.append("### PNG Chunks\n")
+                md.append("| Type | Offset | Size | CRC OK |")
+                md.append("| --- | --- | --- | --- |")
+                for c in chunks[:30]:
+                    md.append(f"| {c.get('type', '?')} | {c.get('offset', '?')} | {c.get('size', '?')} | {c.get('crc_ok', '?')} |")
+
+            # CRC errors
+            crc_errs = fs.get("crc_errors", [])
+            if crc_errs:
+                md.append("\n### ⚠️ CRC Errors\n")
+                for err in crc_errs:
+                    md.append(f"- Chunk **{err.get('type')}** at offset {err.get('offset')}: expected `{err.get('expected_crc')}`, got `{err.get('actual_crc')}`")
+
+            # Text chunks
+            text_chunks = fs.get("text_chunks", [])
+            if text_chunks:
+                md.append("\n### PNG Text Data\n")
+                for tc in text_chunks[:10]:
+                    md.append(f"- **{tc.get('keyword', '?')}**: `{str(tc.get('text', ''))[:200]}`")
+
+            # Dimension brute-force
+            dim = fs.get("dimension_brute_force", {})
+            if isinstance(dim, dict) and dim.get("status") == "DIMENSIONS RECOVERED":
+                md.append(f"\n### 🚨 PNG Dimensions Corrected\n")
+                md.append(f"- Original: {dim.get('original_dimensions')}")
+                md.append(f"- Corrected: {dim.get('correct_dimensions')}")
+
+            # JPEG comments
+            if fs.get("comments"):
+                md.append("\n### JPEG Comments\n")
+                for c in fs["comments"][:5]:
+                    md.append(f"- `{str(c)[:200]}`")
+
+            # GIF frames
+            if fs.get("frame_count"):
+                md.append(f"\n- **GIF Frames**: {fs['frame_count']}")
+        else:
+            md.append(f"Format-specific analysis: {fs.get('status', fs.get('error', 'N/A'))}")
+
+        # ── 7. LSB Analysis ───────────────────────────────────────────
+        md.append("\n---\n## 🧬 LSB Analysis\n")
         lsb_rand = lsb.get("lsb_randomness", {})
-        if lsb_rand:
-            md.append("| Channel | One's Ratio | Run Ratio | Entropy | Verdict |")
+        if isinstance(lsb_rand, dict) and lsb_rand:
+            md.append("### LSB Randomness Statistics\n")
+            md.append("| Channel | 1's Ratio | Run Ratio | Byte Entropy | Verdict |")
             md.append("| --- | --- | --- | --- | --- |")
             for k, v in lsb_rand.items():
-                md.append(f"| {k} | {v.get('ratio_ones', 0):.4f} | {v.get('run_ratio', 0):.4f} | {v.get('byte_entropy', 0):.4f} | {v.get('verdict')} |")
-        
+                if isinstance(v, dict):
+                    md.append(f"| {k} | {v.get('ratio_ones', 0):.4f} | {v.get('run_ratio', 0):.4f} | {v.get('byte_entropy', 0):.4f} | {v.get('verdict', 'N/A')} |")
+
+        if lsb.get("flags_found"):
+            md.append("\n### 🚩 Flags Found in LSB\n")
+            for f in lsb["flags_found"]:
+                md.append(f"- `{f}`")
+
         if lsb.get("successful_extractions"):
-            md.append("\n### Readable LSB Payloads")
-            for ext in lsb["successful_extractions"]:
-                md.append(f"- **{ext['channel_key']} plane** (Order: {ext['order']}): `{ext['text_preview']}`")
+            md.append("\n### Readable LSB Payloads\n")
+            for e in lsb["successful_extractions"][:10]:
+                md.append(f"- **{e.get('channel_key', '?')}** (order: {e.get('order', '?')}): `{e.get('text_preview', '')[:200]}`")
 
-        # Statistics
-        pix = self.results.get("pixel_analysis", {})
-        md.append(f"\n## 📈 Statistical Analysis")
-        chi = pix.get("chi_square", {})
-        if chi and "channels" in chi:
-            md.append("### Chi-Square Stego Test")
-            md.append("| Channel | Chi-Stat | P-Value | Verdict |")
-            md.append("| --- | --- | --- | --- |")
-            for k, v in chi.get("channels", {}).items():
-                md.append(f"| {k} | {v.get('chi2_statistic')} | {v.get('p_value')} | {v.get('verdict')} |")
+        if lsb.get("payload_detected"):
+            md.append("\n> 🚨 **Length header detected** — structured payload embedded in LSB data")
 
-        rs = pix.get("rs_analysis", {})
-        if rs and "channels" in rs:
-            md.append("\n### RS-Analysis Test")
-            md.append("| Channel | R+ / S+ | R- / S- | Est. Payload | Verdict |")
-            md.append("| --- | --- | --- | --- | --- |")
-            for k, v in rs.get("channels", {}).items():
-                md.append(f"| {k} | {v.get('R_M')} / {v.get('S_M')} | {v.get('R_neg_M')} / {v.get('S_neg_M')} | {v.get('estimated_message_length') * 100:.2f}% | {v.get('verdict')} |")
+        # ── 8. Statistical Analysis ───────────────────────────────────
+        md.append("\n---\n## 📈 Statistical Pixel Analysis\n")
+        if isinstance(pix, dict) and not pix.get("error"):
+            # Overall verdict
+            ov = pix.get("overall_verdict", "N/A")
+            md.append(f"**Overall Verdict**: {ov}\n")
 
-        # Embedded files
-        md.append(f"\n## 📦 Embedded Files & Carver")
-        if not ea.get("findings"):
-            md.append("No embedded file signatures detected.")
+            # Chi-square
+            chi = pix.get("chi_square", {})
+            chi_ch = chi.get("channels", {}) if isinstance(chi, dict) else {}
+            if chi_ch:
+                md.append("### Chi-Square Test\n")
+                md.append("| Channel | χ² Statistic | P-Value | DOF | Verdict |")
+                md.append("| --- | --- | --- | --- | --- |")
+                for k, v in chi_ch.items():
+                    if isinstance(v, dict):
+                        md.append(f"| {k} | {v.get('chi2_statistic', 'N/A')} | {v.get('p_value', 'N/A')} | {v.get('degrees_of_freedom', 'N/A')} | {v.get('verdict', 'N/A')} |")
+
+            # RS Analysis
+            rs = pix.get("rs_analysis", {})
+            rs_ch = rs.get("channels", {}) if isinstance(rs, dict) else {}
+            if rs_ch:
+                md.append("\n### RS Analysis\n")
+                md.append("| Channel | R(M) | S(M) | R(-M) | S(-M) | Est. Length | Verdict |")
+                md.append("| --- | --- | --- | --- | --- | --- | --- |")
+                for k, v in rs_ch.items():
+                    if isinstance(v, dict):
+                        est = v.get("estimated_message_length", 0) or 0
+                        md.append(f"| {k} | {v.get('R_M', 'N/A')} | {v.get('S_M', 'N/A')} | {v.get('R_neg_M', 'N/A')} | {v.get('S_neg_M', 'N/A')} | {est*100:.2f}% | {v.get('verdict', 'N/A')} |")
+
+            # Sample Pairs
+            spa = pix.get("sample_pairs", {})
+            if isinstance(spa, dict) and spa.get("channels"):
+                md.append("\n### Sample Pairs Analysis (SPA)\n")
+                spa_ch = spa.get("channels", {})
+                for k, v in spa_ch.items():
+                    if isinstance(v, dict):
+                        md.append(f"- **{k}**: estimated length = {v.get('estimated_message_length', 0)*100:.2f}%, verdict = {v.get('verdict', 'N/A')}")
+
+            # Sliding chi-square
+            sliding = pix.get("sliding_chi_square", {})
+            if isinstance(sliding, dict) and sliding.get("embedding_cutoff_detected"):
+                md.append(f"\n### Sliding Chi-Square\n")
+                md.append(f"- Embedding cutoff detected at pixel ~{sliding.get('estimated_cutoff_pixel', '?')}")
+
+            # Unique colors
+            uc = pix.get("unique_colors", {})
+            if isinstance(uc, dict):
+                md.append(f"\n- **Unique Colors**: {uc.get('unique_colors', 'N/A')} / {uc.get('effective_max', 'N/A')} ({uc.get('verdict', '')})")
+
+            # Entropy per channel
+            ent = pix.get("entropy", {})
+            if isinstance(ent, dict) and ent.get("channels"):
+                md.append("\n### Per-Channel Entropy\n")
+                for k, v in ent["channels"].items():
+                    if isinstance(v, dict):
+                        md.append(f"- **{k}**: {v.get('entropy', 'N/A')} bits {'⚠️' if v.get('is_high') else '✅'}")
         else:
-            md.append("| Type | Offset | Size | Status |")
-            md.append("| --- | --- | --- | --- |")
+            md.append("Statistical pixel analysis not available.")
+
+        # ── 9. Visual Analysis ────────────────────────────────────────
+        md.append("\n---\n## 🎨 Visual Analysis\n")
+        if isinstance(va, dict) and not va.get("error"):
+            generated = va.get("generated_files", va.get("files", []))
+            if isinstance(generated, list) and generated:
+                md.append(f"Generated {len(generated)} visual analysis images in the output directory:\n")
+                for gf in generated[:20]:
+                    fname = os.path.basename(gf) if isinstance(gf, str) else gf.get("filename", "?")
+                    md.append(f"- `{fname}`")
+            else:
+                md.append("Visual analysis images generated in output directory.")
+        else:
+            md.append("Visual analysis was skipped or failed.")
+
+        # ── 10. Embedded Files ────────────────────────────────────────
+        md.append("\n---\n## 📦 Embedded Files\n")
+        if isinstance(ea, dict):
+            findings_list = ea.get("findings", [])
+            extracted = ea.get("extracted_files", [])
+            if extracted:
+                md.append("| File | Offset | Size | Saved As |")
+                md.append("| --- | --- | --- | --- |")
+                for ex in extracted:
+                    saved = os.path.basename(ex.get("saved_path", "")) if ex.get("saved_path") else "N/A"
+                    md.append(f"| {ex.get('name', '?')} | {ex.get('offset', '?')} | {ex.get('size_bytes', 0):,} bytes | `{saved}` |")
+            elif findings_list:
+                md.append(f"Found {len(findings_list)} embedded signature(s) but extraction was not possible.")
+            else:
+                md.append("No embedded files detected.")
+        else:
+            md.append("Embedded file analysis not available.")
+
+        # ── 11. Encoding Detection ────────────────────────────────────
+        md.append("\n---\n## 🔡 Encoding Detection\n")
+        if isinstance(enc, dict) and not enc.get("error"):
+            summary = enc.get("summary", "")
+            if summary:
+                md.append(f"**Summary**: {summary}\n")
+            decoded_results = enc.get("decoded_results", [])
+            if decoded_results:
+                md.append("| Encoding | Confidence | Decoded Data |")
+                md.append("| --- | --- | --- |")
+                for dr in decoded_results[:15]:
+                    conf = dr.get("confidence", 0)
+                    md.append(f"| {dr.get('encoding_type', '?')} | {conf:.0%} | `{str(dr.get('decoded_data', ''))[:100]}` |")
+            enc_flags = enc.get("flags_found", [])
+            if enc_flags:
+                md.append("\n### 🚩 Flags Found via Decoding\n")
+                for f in enc_flags:
+                    md.append(f"- `{f}`")
+        else:
+            status = enc.get("status", enc.get("error", "Not available"))
+            md.append(f"Encoding detection: {status}")
+
+        # ── 12. External Tools ────────────────────────────────────────
+        md.append("\n---\n## 🔧 External Tools\n")
+        if isinstance(ext, dict) and ext and not isinstance(ext, str):
+            for tool_name, tool_res in ext.items():
+                if not isinstance(tool_res, dict):
+                    continue
+                status = tool_res.get("status", "unknown")
+                emoji = "✅" if status == "success" else ("⏭️" if status == "skipped" else "❌")
+                md.append(f"### {emoji} {tool_name} — {status.upper()}\n")
+                if status == "success":
+                    findings_t = tool_res.get("findings", [])
+                    if findings_t:
+                        for ft in findings_t[:5]:
+                            md.append(f"- {ft}")
+                    output = tool_res.get("output", tool_res.get("raw_output", ""))
+                    if output:
+                        md.append(f"\n```\n{str(output)[:500]}\n```")
+                elif tool_res.get("error"):
+                    md.append(f"*Error: {tool_res['error']}*")
+        else:
+            md.append("External tools were skipped or not available.")
+
+        # ── 13. Audio Analysis ────────────────────────────────────────
+        audio = self.results.get("audio_analysis", {})
+        md.append("\n---\n## 🔊 Audio Analysis\n")
+        if isinstance(audio, dict) and not audio.get("error"):
+            audio_info = audio.get("audio_info", {})
+            if audio_info:
+                md.append("| Property | Value |")
+                md.append("| --- | --- |")
+                md.append(f"| **Format** | {audio_info.get('format', 'N/A')} |")
+                md.append(f"| **Sample Rate** | {audio_info.get('sample_rate', 'N/A')} Hz |")
+                md.append(f"| **Channels** | {audio_info.get('channels', 'N/A')} |")
+                md.append(f"| **Bit Depth** | {audio_info.get('bit_depth', 'N/A')} |")
+                md.append(f"| **Duration** | {audio_info.get('duration_seconds', 'N/A')}s |")
+
+            # Spectrograms
+            spec_files = audio.get("spectrogram_files", [])
+            if spec_files:
+                md.append("\n### 📈 Spectrograms\n")
+                md.append("> **Check these spectrograms for hidden text!** CTF flags are often embedded as visible patterns.\n")
+                for sf in spec_files:
+                    md.append(f"- `{os.path.basename(sf)}`")
+
+            # DTMF
+            dtmf = audio.get("dtmf_decoded", "")
+            if dtmf:
+                md.append(f"\n### 📞 DTMF Tones Decoded\n")
+                md.append(f"**Decoded sequence**: `{dtmf}`\n")
+
+            # Morse
+            morse = audio.get("morse_decoded", "")
+            if morse:
+                md.append(f"\n### 📡 Morse Code Decoded\n")
+                md.append(f"**Decoded message**: `{morse}`\n")
+
+            # LSB
+            lsb_audio = audio.get("lsb_extraction", {})
+            if isinstance(lsb_audio, dict) and lsb_audio.get("readable_text"):
+                md.append(f"\n### 🔑 Audio LSB Extraction\n")
+                md.append(f"**Method**: {lsb_audio.get('method', 'audio_lsb')}\n")
+                md.append(f"```\n{lsb_audio['readable_text'][:500]}\n```")
+
+            # Phase
+            phase = audio.get("phase_analysis", {})
+            if isinstance(phase, dict) and phase.get("suspicious"):
+                md.append(f"\n### ⚠️ Phase Encoding Anomaly\n")
+                md.append(f"{phase.get('details', 'Phase discontinuities detected')}")
+
+            # Flags
+            audio_flags = audio.get("flags_found", [])
+            if audio_flags:
+                md.append("\n### 🚩 Flags Found in Audio\n")
+                for af in audio_flags:
+                    md.append(f"- 🔴 `{af}`")
+
+            verdict = audio.get("overall_verdict", "CLEAN")
+            md.append(f"\n**Audio Verdict**: {verdict}")
+        elif isinstance(audio, dict) and audio.get("error"):
+            md.append(f"Audio analysis error: {audio['error']}")
+        else:
+            md.append("No audio file detected or audio analysis was not applicable.")
+
+        # ── Footer ────────────────────────────────────────────────────
+        md.append("\n---\n")
+        md.append(f"*Report generated by StegXtract v2.0 — Ultimate Steganography CTF Forensics Toolkit*  ")
+        md.append(f"*{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*")
+
+        return md
+
+    # ------------------------------------------------------------------ #
+    #  Findings collector                                                 #
+    # ------------------------------------------------------------------ #
+
+    def _collect_findings(self, fa, sa, lsb, fs, ea, pix, meta, enc, ext):
+        """Walk through all results and categorize findings by severity."""
+        c: List[str] = []  # critical
+        h: List[str] = []  # high
+        m: List[str] = []  # medium
+        l: List[str] = []  # low
+        i: List[str] = []  # info
+
+        # File analysis
+        if isinstance(fa, dict):
+            if self._g(fa, "extension_mismatch", "mismatch"):
+                h.append(f"Extension mismatch: {self._g(fa, 'extension_mismatch', 'detected_type')} vs {self._g(fa, 'extension_mismatch', 'extension')}")
+            trailer = fa.get("trailer", fa.get("trailer_analysis", {}))
+            if isinstance(trailer, dict) and trailer.get("has_appended_data"):
+                h.append(f"Appended data: {trailer.get('appended_bytes_count', 0):,} bytes after EOF")
+            if self._g(fa, "dual_headers", "found"):
+                h.append("Multiple file headers detected (possible file concatenation)")
+            if self._g(fa, "polyglot", "is_polyglot"):
+                c.append(f"Polyglot file: valid as {', '.join(self._g(fa, 'polyglot', 'matched_formats', default=[]))}")
+            if self._g(fa, "entropy_anomalies", "anomalies_found"):
+                zones = self._g(fa, "entropy_anomalies", "zones", default=[])
+                m.append(f"{len(zones)} entropy anomaly zone(s) detected")
+
+        # Strings
+        if isinstance(sa, dict):
+            for f in sa.get("flags_found", []):
+                c.append(f"CTF flag in strings: {f}")
+            for b in sa.get("base64_strings", [])[:3]:
+                m.append(f"Base64 decoded: {b.get('decoded', '')[:60]}")
+
+        # LSB
+        if isinstance(lsb, dict):
+            for f in lsb.get("flags_found", []):
+                c.append(f"CTF flag in LSB: {f}")
+            for e in lsb.get("successful_extractions", [])[:3]:
+                h.append(f"LSB payload ({e.get('channel_key', '?')}): {e.get('text_preview', '')[:60]}")
+            if lsb.get("payload_detected"):
+                h.append("Structured LSB payload with length header detected")
+
+        # Format-specific
+        if isinstance(fs, dict):
+            for err in fs.get("crc_errors", []):
+                h.append(f"PNG CRC error: chunk {err.get('type')} at offset {err.get('offset')}")
+            dim = fs.get("dimension_brute_force", {})
+            if isinstance(dim, dict) and dim.get("status") == "DIMENSIONS RECOVERED":
+                c.append(f"PNG dimensions corrected: {dim.get('original_dimensions')} → {dim.get('correct_dimensions')}")
+            for comment in fs.get("comments", [])[:2]:
+                m.append(f"Image comment: {str(comment)[:60]}")
+
+        # Embedded
+        if isinstance(ea, dict):
             for ex in ea.get("extracted_files", []):
-                md.append(f"| {ex['name']} | {ex['offset']} | {ex.get('size_bytes', 0)} bytes | SAVED AS `{os.path.basename(ex['saved_path'])}` |")
+                c.append(f"Embedded file extracted: {ex.get('name')} ({ex.get('size_bytes', 0):,} bytes)")
 
-        # External tools results
-        ext_tools = self.results.get("external_tools", {})
-        if ext_tools and not isinstance(ext_tools, str):
-            md.append(f"\n## 🔧 External Tools Results")
-            for tool, res_val in ext_tools.items():
-                if isinstance(res_val, dict):
-                    status = res_val.get("status", "error")
-                    md.append(f"### {tool} ({status.upper()})")
-                    if status == "success":
-                        output_prev = res_val.get("output", "")
-                        if output_prev:
-                            md.append(f"```\n{output_prev[:500]}\n```")
-                    elif res_val.get("error"):
-                        md.append(f"*Error: {res_val['error']}*")
+        # Pixel stats
+        if isinstance(pix, dict):
+            chi_ch = self._g(pix, "chi_square", "channels", default={})
+            if isinstance(chi_ch, dict):
+                for k, v in chi_ch.items():
+                    if isinstance(v, dict) and "likely_stego" in v.get("verdict", ""):
+                        h.append(f"Chi-Square stego detected: {k} (p={v.get('p_value')})")
 
-        with open(report_path, "w", encoding="utf-8") as f_rep:
-            f_rep.write("\n".join(md))
-        
-        return report_path
+        # Metadata
+        if isinstance(meta, dict):
+            gps = meta.get("gps", self._g(meta, "exif_analysis", "gps", default={}))
+            if isinstance(gps, dict) and "latitude" in gps:
+                m.append(f"GPS coordinates found: {gps['latitude']}, {gps['longitude']}")
+
+        # Encoding
+        if isinstance(enc, dict):
+            for f in enc.get("flags_found", []):
+                c.append(f"Flag via encoding decode: {f}")
+
+        # External tools
+        if isinstance(ext, dict):
+            for tool_name, tool_res in ext.items():
+                if isinstance(tool_res, dict) and tool_res.get("status") == "success":
+                    c.append(f"External tool success: {tool_name}")
+
+        return c, h, m, l, i

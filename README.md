@@ -1,107 +1,285 @@
-# 🔍 StegXtract
-### *Extract the Invisible. Decode the Impossible.*
+<p align="center">
+  <h1 align="center">🔍 StegXtract v2.0</h1>
+  <p align="center">
+    <b>Ultimate Steganography CTF Forensics Toolkit</b><br>
+    <i>A-to-Z comprehensive image & audio steganographic analysis &bull; Windows + Kali Linux</i>
+  </p>
+</p>
 
-[![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://python.org)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-green.svg)]()
-[![License](https://img.shields.io/badge/License-MIT-yellow.svg)]()
-
-**StegXtract** is the ultimate, cross-platform steganography analysis and extraction tool designed specifically for CTF players and digital forensics experts. It performs an A-to-Z comprehensive scan of image files to discover, extract, and report hidden payloads.
-
-```
-  ____  _            __  ___                  _   
- / ___|| |_ ___  __ _\ \/ / |_ _ __ __ _  ___| |_ 
- \___ \| __/ _ \/ _` |\  /| __| '__/ _` |/ __| __|
-  ___) | ||  __/ (_| |/  \| |_| | | (_| | (__| |_ 
- |____/ \__\___|\__, /_/\_\\__|_|  \__,_|\___|\__|
-                |___/                             
-```
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.8%2B-blue?style=for-the-badge&logo=python" alt="Python 3.8+">
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-green?style=for-the-badge" alt="Platform">
+  <img src="https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge" alt="License">
+  <img src="https://img.shields.io/badge/Version-2.0-red?style=for-the-badge" alt="Version">
+</p>
 
 ---
 
-## 🚀 Key Features
+## 🚀 What is StegXtract?
 
-*   **50 Analysis Techniques**: Integrates 50 native and wrapper analysis routines.
-*   **Fully Cross-Platform**: Native Python analysis covers 80%+ of techniques and works out of the box on Windows and Linux/Kali.
-*   **LSB Brute Force**: Auto-analyzes Least Significant Bits across all channels, bit planes, pixel orderings (row, column, zigzag, spiral, Hilbert), and encoding patterns.
-*   **Advanced Steganalysis**: Runs Chi-Square attacks and Regular-Singular (RS) analysis to mathematically estimate payload ratios.
-*   **PNG CRC & Size Repair**: Scans and fixes dimensions of corrupted/cropped PNGs via IHDR CRC brute-forcing.
-*   **Automatic Data Carver**: Native binwalk fallback that carves out embedded ZIP, RAR, 7z, PDF, PNG, etc.
-*   **Professional Reporting**: Generates clean, color-coded summaries in both Markdown and PDF formats.
+**StegXtract** is a professional-grade, all-in-one steganography forensics toolkit designed for **CTF competitions** and **digital forensics investigations**. It performs an exhaustive A-to-Z analysis of **image and audio files** to detect, extract, and report any hidden data — no matter how advanced the technique.
+
+Drop in an image or audio file. Get a full forensic report. That's it.
+
+> **12,000+ lines of Python** | **60+ analysis techniques** | **Image + Audio** | **13-section reports**
 
 ---
 
-## ⚡ Quick Start
+## ⚡ Feature Matrix (60+ Techniques)
 
-### Installation
+### 🔬 File-Level Analysis
+| Feature | Description |
+|---------|-------------|
+| Magic Byte Detection | 20+ signatures (PNG, JPEG, GIF, BMP, TIFF, WebP, HEIC, AVIF, ICO, PSD, SVG, PDF, ZIP, RAR, 7z) |
+| Extension Mismatch | Detects renamed files |
+| Shannon Entropy | Global + per-block entropy with anomaly zone detection |
+| Dual-Header Detection | Finds multiple image/archive headers (concatenation stego) |
+| Polyglot Detection | Identifies files valid as 2+ formats simultaneously |
+| EOF Trailer Analysis | Smart trailer detection with nested-image awareness (chunk-walk for PNG, marker-walk for JPEG) |
+| Slack Space Analysis | Compares expected vs actual file size |
+| File Hashing | MD5, SHA-1, SHA-256 |
+
+### 📊 Metadata Forensics
+| Feature | Description |
+|---------|-------------|
+| EXIF Extraction | Full tag extraction with GPS coordinate conversion |
+| XMP Parsing | Structured key-value parsing (not just raw XML) |
+| IPTC-IIM | With tag-name mapping and extended-length support |
+| ICC Profile | Color space, rendering intent, profile class |
+| Thumbnail Extraction | With thumbnail-vs-main-image comparison |
+| Integrity Checks | Timeline analysis, tamper-indicative software detection |
+| MakerNote Detection | Camera-specific proprietary data |
+
+### 🧬 LSB Steganography
+| Feature | Description |
+|---------|-------------|
+| Per-Channel Extraction | R, G, B, A — bits 0-7 |
+| Multi-Channel Interleaved | All 6 orderings: RGB, RBG, GRB, GBR, BRG, BGR |
+| Pixel Traversals | Row-major, Column-major, Zigzag, Spiral, Hilbert curve |
+| Multi-Bit Plane | Extracts across multiple bit planes |
+| Length Header Detection | Auto-detects 32-bit length headers (stego tool signatures) |
+| Alpha Channel Attacks | Data hidden in fully opaque pixels |
+| Palette Stego Detection | EzStego/Gifshuffle pattern analysis |
+| Auto Flag Detection | Regex-based CTF flag finding in all extracted data |
+
+### 📈 Statistical Analysis
+| Feature | Description |
+|---------|-------------|
+| Chi-Square Attack | Westfeld's even/odd pair-based chi-square (proper PoV) |
+| RS Analysis | Full Fridrich et al. implementation with vectorized numpy |
+| Sample Pairs Analysis (SPA) | Dumitrescu-Wu-Wang method for message length estimation |
+| Sliding-Window Chi-Square | Detects WHERE embedding stops in pixel stream |
+| Weighted Stego (WS) | Detects LSB matching (not just replacement) |
+| Histogram Analysis | Z-score spike detection, flat channel detection |
+| Per-Channel Entropy | Shannon entropy per color channel |
+| Unique Color Ratio | RGB uniqueness analysis |
+
+### 🔡 Encoding Detection (17 Decoders)
+| # | Encoding | Details |
+|---|----------|---------|
+| 1 | Base64 | Standard + URL-safe |
+| 2 | Base32 | Case-insensitive |
+| 3 | Base85/ASCII85 | Both variants |
+| 4 | Hex | With/without 0x prefix, space-separated |
+| 5 | Binary | 8-bit groups to ASCII |
+| 6 | Octal | Backslash and space-separated |
+| 7 | Morse Code | . and - with / word separators |
+| 8 | ROT13/ROTn | All 25 rotations with English scoring |
+| 9 | URL Encoding | Percent-encoded strings |
+| 10 | Unicode Escapes | \uXXXX sequences |
+| 11 | Reversed Strings | With word/flag detection |
+| 12 | Braille Unicode | U+2800-U+28FF mapping |
+| 13 | Caesar Brute-Force | Top-3 by English score |
+| 14 | Atbash Cipher | A↔Z substitution |
+| 15 | A1Z26 | Number-to-letter (1=A, 2=B) |
+| 16 | NATO Phonetic | Alpha-Bravo-Charlie decoding |
+| 17 | Auto Flag Scan | CTF patterns across all decodings |
+
+### 🔧 External Tool Integration (14 Tools)
+| Tool | Platform | Purpose |
+|------|----------|---------|
+| steghide | Windows/Linux | JPEG/BMP password brute-force |
+| stegseek | Linux | Fast steghide cracker (rockyou.txt) |
+| zsteg | Linux | PNG/BMP LSB analysis |
+| outguess | Linux | JPEG extraction with password brute-force |
+| jsteg | Linux | JPEG LSB reveal |
+| foremost | Linux | File carving |
+| exiftool | Windows/Linux | Deep metadata analysis |
+| pngcheck | Windows/Linux | PNG structure validation |
+| stegcracker | Linux | Steghide brute-force |
+| openstego | Linux | OpenStego extraction with password brute-force |
+| stegoveritas | Linux | Comprehensive stego analysis |
+| strings | Windows/Linux | String extraction (Python fallback on Windows) |
+| binwalk | Windows/Linux | Signature scanning + extraction |
+| identify | Windows/Linux | ImageMagick verbose analysis |
+
+### 📄 Report Generation
+| Feature | Details |
+|---------|---------|
+| Markdown Report | 13-section professional report with TOC, severity coding, embedded image references |
+| PDF Report | Cover page, branded headers/footers, color-coded tables, embedded visual analysis images |
+| Visual Analysis | 40+ generated images (bit planes, channel separations, edge detection, enhanced LSB) |
+
+### 🔊 Audio Steganography (NEW!)
+| Feature | Description |
+|---------|-------------|
+| Spectrogram Generation | Full-frequency + high-frequency (>15kHz) + inverted spectrograms — CTF flags visible as text |
+| Audio LSB Extraction | LSB from 16-bit PCM samples with length-header detection |
+| DTMF Tone Detection | Goertzel algorithm decodes phone keypad tones to digits |
+| Morse Code Detection | Amplitude-based dot/dash detection with auto-decode |
+| Phase Encoding Detection | Phase discontinuity analysis for phase-encoding stego |
+| Audio Metadata | RIFF INFO chunks (WAV), ID3v1 tags (MP3) |
+| Audio Strings/Flags | CTF flag pattern search in raw audio bytes |
+| Format Support | WAV, MP3, FLAC, OGG (with ffmpeg auto-conversion) |
+
+---
+
+## 📦 Installation
+
+### Requirements
+- **Python 3.8+**
+- **pip packages**: `Pillow`, `numpy`, `scipy`, `fpdf2`, `colorama`, `matplotlib`
+
+### Quick Install
 
 ```bash
-# Clone the repository
-git clone https://github.com/yourusername/StegXtract.git
-cd StegXtract
+# Option 1: pip install (recommended)
+pip install stegxtract
 
-# Install Python requirements
+# Option 2: Clone the repository
+git clone https://github.com/ShubhamShinde148/StegXtract.git
+cd StegXtract
 pip install -r requirements.txt
 ```
 
-*Note: For PDF report generation, `fpdf2` is required (automatically installed via requirements).*
+### External Tools (Optional — for maximum analysis)
 
-### Optional: External CLI Tools (Linux / Kali Linux)
-StegXtract automatically detects and integrates external tools if they are available in your path:
-
+**Kali Linux** (most tools pre-installed):
 ```bash
-# Install core forensics utilities
-sudo apt update
-sudo apt install steghide foremost outguess pngcheck exiftool
-
-# Install zsteg (requires ruby-dev)
-sudo apt install ruby-dev
+sudo apt install steghide stegseek outguess foremost exiftool pngcheck binwalk
 sudo gem install zsteg
+pip install stegoveritas stegcracker
 ```
+
+**Windows**:
+- steghide: Download from [steghide.sourceforge.net](http://steghide.sourceforge.net/)
+- exiftool: Download from [exiftool.org](https://exiftool.org/)
+- binwalk: `pip install binwalk`
+- Other tools: Most are Linux-only; StegXtract gracefully skips unavailable tools
 
 ---
 
-## 📖 Usage
+## 🎮 Usage
 
-### Standard Scan
-Performs a comprehensive scan, auto-extracts visual bit planes, carves embedded files, and outputs Markdown + PDF reports:
+### Basic Scan
 ```bash
-python stegxtract.py target.png
+python stegxtract.py challenge.png
 ```
 
-### Deep Analysis
-Runs all LSB combinatorials, deeper keyword scans, and attempts password brute-forcing:
+### Deep Scan (Maximum Analysis)
 ```bash
-python stegxtract.py target.jpg --mode deep
+python stegxtract.py challenge.png --deep
 ```
 
-### Custom Wordlist
-Use a specific wordlist for steghide/stegseek password cracking:
+### Quick Scan (Fast Mode)
 ```bash
-python stegxtract.py target.jpg --wordlist /usr/share/wordlists/rockyou.txt
+python stegxtract.py challenge.png --quick
+```
+
+### Audio File Analysis
+```bash
+python stegxtract.py secret.wav                      # Full audio stego analysis
+python stegxtract.py message.mp3 --no-external       # Audio + skip external tools
+```
+
+### With Custom Wordlist
+```bash
+python stegxtract.py challenge.jpg -w /usr/share/wordlists/rockyou.txt
+```
+
+### Skip External Tools (Pure Python)
+```bash
+python stegxtract.py challenge.png --no-external
+```
+
+### Markdown Report Only
+```bash
+python stegxtract.py challenge.png -f md
 ```
 
 ### Check Available Tools
-Verify which optional external tools are currently installed and active:
 ```bash
 python stegxtract.py --tools
 ```
 
+### All Options
+```
+usage: stegxtract.py [-h] [-o OUTPUT] [-f {both,md,pdf}] [-m {quick,normal,deep}]
+                     [-w WORDLIST] [--tools] [--no-visual] [--no-external]
+                     [--deep] [--quick] [--version]
+                     [image]
+
+StegXtract 🔍 — Ultimate Steganography CTF Forensics Toolkit
+```
+
 ---
 
-## 🛠️ Supported Analysis Modules
+## 🏗️ Architecture
 
-1.  **File Analyzer**: Magic bytes detection, extension mismatches, size checks, and file hashing (MD5, SHA-256).
-2.  **Metadata Analyzer**: EXIF tag parser, Adobe XMP extractor, IPTC records scanner, ICC profile checker, and embedded thumbnail carver.
-3.  **Strings Analyzer**: Extract ASCII & Unicode (LE/BE) strings, search for URL/Email formats, regex match CTF flags, base64/hex word auto-decoding.
-4.  **Hex Analyzer**: Verifies logical EOF bounds, extracts data appended after EOF, maps large null/padding regions.
-5.  **LSB Analyzer**: Single-channel R/G/B/A extractions, interleaved multi-channel extraction (RGB, BGR, etc.), pixel traversal variations (Zigzag, Spiral, Hilbert curve), LSB plane visualization.
-6.  **Pixel Stats**: Chi-Square Goodness-of-Fit test for pixel pairs, Regular-Singular (RS) steganographic estimation, unique color ratio analysis.
-7.  **Visual Analyzer**: Generates R/G/B LSB bit planes, separated channel grayscales, color palette randomizations.
-8.  **Format-Specific**: PNG chunk CRC validator, IHDR dimension brute-forcer, JPEG marker table generator, GIF frame delay binary decoder.
-9.  **Embedded File Carver**: Scans signatures and extracts ZIP, RAR, 7z, PDF, PNG, WEBP, WAV, etc.
-10. **External wrappers**: Graceful subprocess wrapping of `zsteg`, `steghide`, `stegseek`, `foremost`, `outguess`, `pngcheck`, and `exiftool`.
+```
+StegXtract/
+├── stegxtract.py              # CLI entry point
+├── core/
+│   ├── scanner.py             # Master orchestrator (11 scan steps)
+│   ├── file_analyzer.py       # Magic bytes, entropy, polyglot, dual-header
+│   ├── metadata_analyzer.py   # EXIF, XMP, IPTC, ICC, thumbnail forensics
+│   ├── string_analyzer.py     # ASCII/Unicode string extraction
+│   ├── hex_analyzer.py        # Hex dump, embedded signature scanning
+│   ├── lsb_analyzer.py        # LSB extraction (5 traversals × 6 orderings)
+│   ├── pixel_analyzer.py      # Chi-square, RS, SPA, sliding chi-square
+│   ├── visual_analyzer.py     # Bit plane images, channel separations
+│   ├── png_analyzer.py        # PNG chunk parsing, CRC validation, IHDR brute-force
+│   ├── jpeg_analyzer.py       # JPEG marker analysis, quantization tables
+│   ├── gif_analyzer.py        # GIF frame analysis, timing data
+│   ├── embedded_analyzer.py   # File carving and extraction
+│   ├── encoding_detector.py   # 17 encoding decoders with auto-flag detection
+│   └── external_tools.py      # 14 external CLI tool integrations
+├── report/
+│   ├── md_generator.py        # Professional Markdown report (12 sections)
+│   └── pdf_generator.py       # Professional PDF report with embedded images
+├── utils/
+│   ├── colors.py              # Colored terminal output
+│   └── platform_check.py      # Cross-platform tool detection
+├── requirements.txt
+└── README.md
+```
+
+---
+
+## 🏆 Why StegXtract?
+
+| Feature | StegXtract | zsteg | stegsolve | stegseek |
+|---------|-----------|-------|-----------|----------|
+| Multi-format (PNG/JPEG/GIF/BMP) | ✅ | PNG only | ✅ | JPEG only |
+| Chi-Square + RS + SPA | ✅ | ❌ | ❌ | ❌ |
+| 5 pixel traversal orders | ✅ | ❌ | ❌ | ❌ |
+| 17 encoding decoders | ✅ | ❌ | ❌ | ❌ |
+| Professional PDF/MD reports | ✅ | ❌ | ❌ | ❌ |
+| 14 external tool integration | ✅ | ❌ | ❌ | ❌ |
+| Cross-platform (Win + Linux) | ✅ | Linux | Java | Linux |
+| Auto CTF flag detection | ✅ | Partial | ❌ | ❌ |
+| Polyglot detection | ✅ | ❌ | ❌ | ❌ |
+| Entropy anomaly zones | ✅ | ❌ | ❌ | ❌ |
 
 ---
 
 ## 📄 License
-This project is licensed under the MIT License.
+
+MIT License — see [LICENSE](LICENSE) for details.
+
+---
+
+<p align="center">
+  <b>Built for CTF players, by CTF players</b><br>
+  <i>Drop an image. Get the flag. 🚩</i>
+</p>
