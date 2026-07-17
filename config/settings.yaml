@@ -1,0 +1,41 @@
+# ============================================================
+# StegXtract v2.1 — Global Settings
+# ============================================================
+
+# Scan defaults
+scan:
+  default_mode: normal          # quick | normal | deep | nuclear
+  default_format: both          # md | pdf | both
+  max_file_size_mb: 100         # Skip files larger than this
+  timeout_per_tool: 30          # Seconds before killing external tool
+
+# Output
+output:
+  default_dir: output           # Relative to scan target
+  save_visual: true             # Generate bit plane / channel images
+  save_histograms: true         # Generate statistical histograms
+
+# External tools
+tools:
+  use_external: true            # Set false to skip all external CLI tools
+  tool_paths: {}                # Custom paths: e.g., steghide: /usr/local/bin/steghide
+
+# Password brute-force
+passwords:
+  use_smart_passwords: true     # Generate from filename/metadata
+  use_builtin_wordlist: true    # Use wordlists/common.txt
+  max_wordlist_attempts: 500    # Cap for external wordlist
+  four_digit_bruteforce: false  # Try 0000-9999 (nuclear mode only)
+
+# Reporting
+report:
+  include_recommendations: true
+  include_confidence_scores: true
+  max_report_preview_chars: 5000
+
+# Nuclear mode settings
+nuclear:
+  xor_bruteforce: true          # Try all 256 single-byte XOR keys
+  xor_multibyte: true           # Try 2-byte XOR with frequency analysis
+  all_offset_strings: true      # Extract strings at every offset
+  base64_decode_all: true       # Base64-decode all extracted strings

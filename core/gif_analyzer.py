@@ -4,8 +4,15 @@ Parses GIF frames, extracts comment blocks, analyzes frame delays, and inspects 
 """
 
 import os
+import math
 from PIL import Image, ImageSequence
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Tuple
+
+try:
+    import numpy as np
+    _HAS_NP = True
+except ImportError:
+    _HAS_NP = False
 
 class GIFAnalyzer:
     """Manages raw GIF structural analysis and multi-frame forensics."""
@@ -146,6 +153,135 @@ class GIFAnalyzer:
             idx += 2
         return extensions
 
+    def _detect_palette_duplicates(self) -> Dict[str, Any]:
+        """Check for duplicate or near-duplicate colors in the GIF palette.
+
+        Duplicate palette entries are a classic stego indicator — they allow
+        visually identical pixels to carry different index values (hidden data).
+        """
+        result: Dict[str, Any] = {
+            "has_palette": False,
+            "palette_size": 0,
+            "exact_duplicates": [],
+            "near_duplicates": [],
+            "suspicious": False,
+        }
+        try:
+            img = Image.open(self.filepath)
+            if img.mode != "P":
+                return result
+
+            palette = img.getpalette()
+            if not palette:
+                return result
+
+            # palette is a flat list [R,G,B, R,G,B, ...]
+            colors = [(palette[i], palette[i+1], palette[i+2]) for i in range(0, len(palette), 3)]
+            result["has_palette"] = True
+            result["palette_size"] = len(colors)
+
+            # Exact duplicates
+            seen = {}
+            for i, c in enumerate(colors):
+                if c in seen:
+                    result["exact_duplicates"].append({
+                        "index_a": seen[c], "index_b": i,
+                        "color": f"#{c[0]:02x}{c[1]:02x}{c[2]:02x}",
+                    })
+                else:
+                    seen[c] = i
+
+            # Near-duplicates (distance < 3 in RGB space)
+            for i in range(len(colors)):
+                for j in range(i + 1, min(i + 20, len(colors))):  # Check nearby entries
+                    dr = colors[i][0] - colors[j][0]
+                    dg = colors[i][1] - colors[j][1]
+                    db = colors[i][2] - colors[j][2]
+                    dist = math.sqrt(dr*dr + dg*dg + db*db)
+                    if 0 < dist < 3:
+                        result["near_duplicates"].append({
+                            "index_a": i, "index_b": j,
+                            "distance": round(dist, 2),
+                        })
+
+            if result["exact_duplicates"] or len(result["near_duplicates"]) > 3:
+                result["suspicious"] = True
+
+        except Exception:
+            pass
+        return result
+
+    def _analyze_palette_ordering(self) -> Dict[str, Any]:
+        """Analyze if palette ordering is natural or shuffled.
+
+        Natural palettes cluster similar colors together. Stego tools often
+        shuffle palette ordering to embed data in pixel index assignments.
+        """
+        result: Dict[str, Any] = {
+            "has_palette": False,
+            "ordering": "unknown",
+            "avg_consecutive_distance": 0.0,
+            "avg_nearest_neighbor_distance": 0.0,
+            "shuffled_indicator": False,
+        }
+        try:
+            img = Image.open(self.filepath)
+            if img.mode != "P":
+                return result
+
+            palette = img.getpalette()
+            if not palette:
+                return result
+
+            colors = [(palette[i], palette[i+1], palette[i+2]) for i in range(0, len(palette), 3)]
+            if len(colors) < 4:
+                return result
+
+            result["has_palette"] = True
+
+            # Average distance between consecutive palette entries
+            consec_dists = []
+            for i in range(len(colors) - 1):
+                dr = colors[i][0] - colors[i+1][0]
+                dg = colors[i][1] - colors[i+1][1]
+                db = colors[i][2] - colors[i+1][2]
+                consec_dists.append(math.sqrt(dr*dr + dg*dg + db*db))
+
+            avg_consec = sum(consec_dists) / max(len(consec_dists), 1)
+            result["avg_consecutive_distance"] = round(avg_consec, 2)
+
+            # Average nearest-neighbor distance
+            nn_dists = []
+            for i in range(min(len(colors), 64)):  # Sample first 64
+                min_dist = float('inf')
+                for j in range(len(colors)):
+                    if i == j:
+                        continue
+                    dr = colors[i][0] - colors[j][0]
+                    dg = colors[i][1] - colors[j][1]
+                    db = colors[i][2] - colors[j][2]
+                    d = math.sqrt(dr*dr + dg*dg + db*db)
+                    if d < min_dist:
+                        min_dist = d
+                nn_dists.append(min_dist)
+
+            avg_nn = sum(nn_dists) / max(len(nn_dists), 1)
+            result["avg_nearest_neighbor_distance"] = round(avg_nn, 2)
+
+            # If consecutive distances >> nearest-neighbor distances,
+            # the palette is shuffled (stego indicator)
+            if avg_nn > 0 and avg_consec / max(avg_nn, 0.1) > 5:
+                result["shuffled_indicator"] = True
+                result["ordering"] = "shuffled (possible stego)"
+            elif avg_consec < 30:
+                result["ordering"] = "clustered (natural)"
+            else:
+                result["ordering"] = "mixed"
+
+        except Exception:
+            pass
+        return result
+
     def analyze(self) -> Dict[str, Any]:
         """Perform full GIF analysis."""
         header = self.parse_header()
@@ -156,12 +292,24 @@ class GIFAnalyzer:
         delays = self.analyze_frame_delays()
         comments = self.extract_comments()
         apps = self.extract_app_extensions()
+        palette_dupes = self._detect_palette_duplicates()
+        palette_order = self._analyze_palette_ordering()
+
+        # Build timing_data for scanner compatibility
+        timing_data = {
+            "delays_ms": delays.get("delays_ms", []),
+            "suspicious": bool(delays.get("delays_encoded_binary")),
+            "binary_encoding": delays.get("delays_encoded_binary", ""),
+        }
 
         return {
             "header": header,
-            "frames_count": len(frames),
-            "frame_paths": frames[:10], # Report paths of first 10 frames
+            "frame_count": len(frames),
+            "frame_paths": frames[:10],
+            "timing_data": timing_data,
             "delays": delays,
             "comments": comments,
-            "application_extensions": apps
+            "application_extensions": apps,
+            "palette_analysis": palette_dupes,
+            "palette_ordering": palette_order,
         }

@@ -37,6 +37,27 @@ COMMON_PASSWORDS: List[str] = [
     "admin", "letmein", "welcome", "monkey", "dragon", "master",
     "qwerty", "abc123", "password1", "iloveyou", "trustno1",
     "steg", "flag", "ctf", "pass", "test", "1234", "12345",
+    # CTF-specific
+    "stego", "hackme", "hack", "capture", "theflag", "forensics",
+    "crypto", "security", "p4ssw0rd", "s3cr3t", "h1dd3n",
+    "s4f3", "r00t", "toor", "kali", "linux", "hacker",
+    "cyber", "pwn", "exploit", "inject", "shell", "reverse",
+    "decode", "encode", "extract", "embed", "pixel", "lsb",
+    "f5", "outguess", "jsteg", "steghide", "openstego",
+    # Common words
+    "love", "shadow", "sunshine", "princess", "football",
+    "charlie", "access", "hello", "batman", "superman",
+    # Numbers
+    "0000", "1111", "1337", "4444", "9999", "0123",
+    "123", "321", "111", "000", "999", "42",
+    "123456789", "12345678", "654321", "112233",
+    # Challenge-related
+    "challenge", "solved", "answer", "key", "unlock",
+    "open", "sesame", "opensesame", "abracadabra",
+    "magic", "wizard", "cipher", "enigma", "turing",
+    # Stego tools
+    "snow", "whitespace", "invisible", "null", "zero",
+    "bit", "byte", "binary", "hex", "base64",
 ]
 
 DEFAULT_ROCKYOU_PATHS: List[str] = [
@@ -1225,6 +1246,161 @@ class ExternalToolsRunner:
         logger.info("Errors: %d tool(s)", len(self._errors))
 
         return self.results
+
+    # ------------------------------------------------------------------
+    # Smart password generation
+    # ------------------------------------------------------------------
+
+    def generate_smart_passwords(self, scan_results: Optional[Dict] = None) -> List[str]:
+        """Generate context-aware passwords from the image itself.
+
+        Derives passwords from:
+        - Filename (with/without extension, reversed, leetspeak)
+        - EXIF metadata (camera model, software, artist, dates)
+        - Image dimensions (width, height, WxH)
+        - GPS coordinates
+        """
+        smart: List[str] = []
+
+        # --- From filename ---
+        base = os.path.splitext(os.path.basename(self.filepath))[0]
+        smart.append(base)
+        smart.append(base.lower())
+        smart.append(base.upper())
+        smart.append(base[::-1])  # reversed
+        # Leetspeak
+        leet = base.lower().replace('a', '4').replace('e', '3').replace('i', '1').replace('o', '0').replace('s', '5').replace('t', '7')
+        smart.append(leet)
+        # Remove underscores/hyphens
+        smart.append(base.replace('_', '').replace('-', ''))
+        # CamelCase split
+        words = re.findall(r'[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+', base)
+        smart.extend(words)
+        # Filename + common suffixes
+        for suffix in ['123', '1', '!', '2024', '2025', '2026']:
+            smart.append(base + suffix)
+            smart.append(base.lower() + suffix)
+
+        # --- From metadata ---
+        if scan_results:
+            meta = scan_results.get('metadata_analysis', {})
+            if isinstance(meta, dict):
+                exif = meta.get('exif_data', {})
+                if isinstance(exif, dict):
+                    for key in ('Software', 'Make', 'Model', 'Artist',
+                                'Copyright', 'ImageDescription', 'XPAuthor'):
+                        val = exif.get(key)
+                        if val and isinstance(val, str) and len(val) < 50:
+                            smart.append(val.strip())
+                            smart.append(val.strip().lower())
+                    # Dates
+                    for key in ('DateTimeOriginal', 'DateTime', 'CreateDate'):
+                        val = exif.get(key)
+                        if val and isinstance(val, str):
+                            # Extract YYYYMMDD
+                            digits = re.sub(r'\D', '', val)
+                            if len(digits) >= 8:
+                                smart.append(digits[:8])  # YYYYMMDD
+                                smart.append(digits[:8][::-1])  # reverse
+                                smart.append(digits[6:8] + digits[4:6] + digits[:4])  # DDMMYYYY
+                    # GPS
+                    gps = meta.get('gps_info', {})
+                    if isinstance(gps, dict):
+                        lat = gps.get('latitude')
+                        lon = gps.get('longitude')
+                        if lat is not None:
+                            smart.append(str(round(float(lat), 4)))
+                        if lon is not None:
+                            smart.append(str(round(float(lon), 4)))
+                        if lat is not None and lon is not None:
+                            smart.append(f"{round(float(lat),2)},{round(float(lon),2)}")
+
+            # Image dimensions
+            fa = scan_results.get('file_analysis', {})
+            if isinstance(fa, dict):
+                w = fa.get('width') or fa.get('image_width')
+                h = fa.get('height') or fa.get('image_height')
+                if w and h:
+                    smart.append(str(w))
+                    smart.append(str(h))
+                    smart.append(f"{w}x{h}")
+                    smart.append(f"{w}{h}")
+                    smart.append(str(w * h))
+
+        # Deduplicate, remove empties
+        seen = set()
+        result = []
+        for pw in smart:
+            pw = str(pw).strip()
+            if pw and pw not in seen:
+                seen.add(pw)
+                result.append(pw)
+        return result[:100]  # cap at 100
+
+    # ------------------------------------------------------------------
+    # XOR brute-force
+    # ------------------------------------------------------------------
+
+    def xor_bruteforce(self, data: bytes, max_results: int = 10) -> List[Dict[str, Any]]:
+        """Try all 256 single-byte XOR keys on data.
+
+        Parameters
+        ----------
+        data : bytes
+            Raw bytes to XOR-decode (e.g., from trailer, LSB extraction).
+        max_results : int
+            Maximum number of results to return.
+
+        Returns
+        -------
+        list of dict
+            Each dict has: key (int), decoded_text (str), confidence (int),
+            is_flag (bool).
+        """
+        if not data or len(data) < 4:
+            return []
+
+        results = []
+        sample = data[:512]  # Analyse first 512 bytes
+        flag_patterns = [
+            re.compile(rb'(?:flag|ctf|key|secret|hack|pwn)\{', re.IGNORECASE),
+            re.compile(rb'FLAG\{[^}]+\}'),
+        ]
+
+        for key in range(256):
+            decoded = bytes(b ^ key for b in sample)
+            # Check printable ratio
+            printable = sum(1 for b in decoded if 32 <= b <= 126)
+            ratio = printable / len(decoded)
+
+            is_flag = any(pat.search(decoded) for pat in flag_patterns)
+
+            if ratio > 0.7 or is_flag:
+                try:
+                    text = decoded.decode('ascii', errors='replace')
+                except Exception:
+                    text = decoded.decode('latin-1', errors='replace')
+
+                confidence = int(ratio * 100)
+                if is_flag:
+                    confidence = 100
+
+                results.append({
+                    'key': key,
+                    'key_hex': f'0x{key:02x}',
+                    'decoded_text': text[:200],
+                    'confidence': confidence,
+                    'is_flag': is_flag,
+                    'printable_ratio': round(ratio, 3),
+                })
+
+        # Sort by confidence descending
+        results.sort(key=lambda x: x['confidence'], reverse=True)
+        return results[:max_results]
+
+    # ------------------------------------------------------------------
+    # Main analyze
+    # ------------------------------------------------------------------
 
     def analyze(self) -> Dict[str, Any]:
         """Run all tools and return a comprehensive analysis report.

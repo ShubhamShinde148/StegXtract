@@ -1,9 +1,9 @@
 """
-StegXtract v2.0 — Master Scanner Orchestrator
+StegXtract v2.1 — Master Scanner Orchestrator
 ===============================================
 
 Runs all analyzer modules in sequence, counts findings, aggregates results,
-and respects scan mode (quick/normal/deep).
+and respects scan mode (quick/normal/deep/nuclear).
 
 Scan Steps:
   1. File Analysis           7. Statistical Pixel Analysis
@@ -11,7 +11,10 @@ Scan Steps:
   3. Strings Analysis        9. Embedded Files Extraction
   4. Hex Analysis           10. Encoding Detection
   5. Format-Specific        11. External Tools (skippable)
-  6. LSB Analysis           12. Audio Analysis (if audio file)
+  6. LSB Analysis           12. Audio Analysis (if audio)
+                            13. Video Analysis (if video)
+                            14. DCT Analysis (if JPEG)
+                            15. Nuclear Scan (if nuclear mode)
 """
 
 import os
@@ -46,6 +49,13 @@ try:
     _HAS_VIDEO = True
 except ImportError:
     _HAS_VIDEO = False
+
+# DCT analyzer — optional import
+try:
+    from .dct_analyzer import DCTAnalyzer
+    _HAS_DCT = True
+except ImportError:
+    _HAS_DCT = False
 
 from utils.colors import (
     banner, success, error, info, warning,
@@ -164,7 +174,10 @@ class StegXtractScanner:
         return self.mode == "quick"
 
     def _is_deep(self) -> bool:
-        return self.mode == "deep"
+        return self.mode in ("deep", "nuclear")
+
+    def _is_nuclear(self) -> bool:
+        return self.mode == "nuclear"
 
     # ------------------------------------------------------------------ #
     #  Master Scan                                                        #
@@ -196,6 +209,15 @@ class StegXtractScanner:
             steps_total += 1  # Add audio step
         if is_video and _HAS_VIDEO:
             steps_total += 1  # Add video step
+
+        # JPEG DCT analysis step
+        is_jpeg = os.path.splitext(self.filepath)[1].lower() in ('.jpg', '.jpeg')
+        if is_jpeg and _HAS_DCT:
+            steps_total += 1
+
+        # Nuclear mode adds extra step
+        if self._is_nuclear():
+            steps_total += 1
 
         curr_step = 1
 
@@ -387,6 +409,34 @@ class StegXtractScanner:
                     finding("info", "JPEG Thumbnail Extracted",
                         f"{len(ja_res['thumbnails_extracted'])} thumbnail(s) saved")
 
+                # Run DCT analysis inline for JPEG
+                if _HAS_DCT:
+                    try:
+                        dct = DCTAnalyzer(self.filepath, self.output_dir)
+                        self.results["dct_analysis"] = dct.analyze()
+                        dct_res = self.results["dct_analysis"]
+                        # JSteg
+                        jsteg = dct_res.get("jsteg_detection", {})
+                        if jsteg.get("detected"):
+                            self.increment_findings("critical")
+                            finding("critical", "JSteg Embedding Detected",
+                                f"Chi² p-value={jsteg.get('p_value', '?')} — confidence {jsteg.get('confidence', 0)}%")
+                        # F5
+                        f5 = dct_res.get("f5_detection", {})
+                        if f5.get("detected"):
+                            self.increment_findings("critical")
+                            finding("critical", "F5 Embedding Detected",
+                                f"Zero-coefficient anomaly — confidence {f5.get('confidence', 0)}%")
+                        # OutGuess
+                        og = dct_res.get("outguess_detection", {})
+                        if og.get("detected"):
+                            self.increment_findings("high")
+                            finding("high", "OutGuess Embedding Detected",
+                                f"Histogram discontinuity — confidence {og.get('confidence', 0)}%")
+                    except Exception as e:
+                        self.results["dct_analysis"] = {"error": str(e)}
+                        logger.debug("DCT analysis failed: %s", e)
+
             elif img_type == "gif":
                 ga = GIFAnalyzer(self.filepath, self.output_dir)
                 self.results["format_specific"] = ga.analyze()
@@ -408,6 +458,19 @@ class StegXtractScanner:
                     self.increment_findings("info")
                     finding("info", "Animated GIF",
                         f"{ga_res['frame_count']} frames detected")
+                # Palette analysis
+                pal = ga_res.get("palette_analysis", {})
+                if isinstance(pal, dict) and pal.get("suspicious"):
+                    n_dupes = len(pal.get("exact_duplicates", []))
+                    n_near = len(pal.get("near_duplicates", []))
+                    self.increment_findings("high")
+                    finding("high", "GIF Palette Anomaly",
+                        f"{n_dupes} exact + {n_near} near-duplicate colors \u2014 possible palette stego")
+                pal_ord = ga_res.get("palette_ordering", {})
+                if isinstance(pal_ord, dict) and pal_ord.get("shuffled_indicator"):
+                    self.increment_findings("medium")
+                    finding("medium", "GIF Palette Shuffled",
+                        f"Palette ordering is unnatural (avg distance={pal_ord.get('avg_consecutive_distance', '?')})")
 
             else:
                 self.results["format_specific"] = {"status": f"No specific analyzer for format: {img_type}"}
@@ -672,6 +735,57 @@ class StegXtractScanner:
             except Exception as e:
                 self.results["video_analysis"] = {"error": str(e)}
                 error(f"Video analysis failed: {str(e)}")
+            curr_step += 1
+
+        # ============================================================== #
+        #  Step 14: Nuclear Scan (if nuclear mode)                        #
+        # ============================================================== #
+        if self._is_nuclear():
+            progress(curr_step, steps_total, "Running Nuclear Analysis (XOR brute-force, deep extraction)...")
+            try:
+                nuclear_results: Dict[str, Any] = {}
+
+                # XOR brute-force on trailer/appended data
+                hex_res = self.results.get("hex_analysis", {})
+                trailer_data = b""
+                if isinstance(hex_res, dict):
+                    trailer_hex = hex_res.get("trailer_data", {})
+                    if isinstance(trailer_hex, dict) and trailer_hex.get("data_hex"):
+                        try:
+                            trailer_data = bytes.fromhex(trailer_hex["data_hex"])
+                        except Exception:
+                            pass
+
+                if trailer_data and len(trailer_data) >= 4:
+                    runner = ExternalToolsRunner(self.filepath, self.output_dir)
+                    xor_results = runner.xor_bruteforce(trailer_data)
+                    nuclear_results["xor_bruteforce"] = xor_results
+                    for xr in xor_results:
+                        if xr.get("is_flag"):
+                            self.increment_findings("critical")
+                            finding("critical", f"XOR Key {xr['key_hex']} Reveals Flag",
+                                xr["decoded_text"][:80])
+                        elif xr.get("confidence", 0) > 80:
+                            self.increment_findings("high")
+                            finding("high", f"XOR Key {xr['key_hex']} Reveals Text",
+                                xr["decoded_text"][:80])
+                else:
+                    nuclear_results["xor_bruteforce"] = []
+
+                # Smart passwords generated
+                runner2 = ExternalToolsRunner(self.filepath, self.output_dir)
+                smart_pws = runner2.generate_smart_passwords(self.results)
+                nuclear_results["smart_passwords_generated"] = len(smart_pws)
+                nuclear_results["smart_passwords_sample"] = smart_pws[:10]
+                if smart_pws:
+                    self.increment_findings("info")
+                    finding("info", "Smart Passwords Generated",
+                        f"{len(smart_pws)} context-aware passwords from filename/metadata")
+
+                self.results["nuclear_analysis"] = nuclear_results
+            except Exception as e:
+                self.results["nuclear_analysis"] = {"error": str(e)}
+                error(f"Nuclear analysis failed: {str(e)}")
             curr_step += 1
 
         # ============================================================== #
