@@ -1,8 +1,8 @@
 <p align="center">
-  <h1 align="center">🔍 StegXtract v2.0</h1>
+  <h1 align="center">🔍 StegXtract v2.1</h1>
   <p align="center">
     <b>Ultimate Steganography CTF Forensics Toolkit</b><br>
-    <i>A-to-Z comprehensive image & audio steganographic analysis &bull; Windows + Kali Linux</i>
+    <i>A-to-Z comprehensive image, audio & video steganographic analysis &bull; Windows + Kali Linux</i>
   </p>
 </p>
 
@@ -10,22 +10,22 @@
   <img src="https://img.shields.io/badge/Python-3.8%2B-blue?style=for-the-badge&logo=python" alt="Python 3.8+">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-green?style=for-the-badge" alt="Platform">
   <img src="https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge" alt="License">
-  <img src="https://img.shields.io/badge/Version-2.0-red?style=for-the-badge" alt="Version">
+  <img src="https://img.shields.io/badge/Version-2.1-red?style=for-the-badge" alt="Version">
 </p>
 
 ---
 
 ## 🚀 What is StegXtract?
 
-**StegXtract** is a professional-grade, all-in-one steganography forensics toolkit designed for **CTF competitions** and **digital forensics investigations**. It performs an exhaustive A-to-Z analysis of **image and audio files** to detect, extract, and report any hidden data — no matter how advanced the technique.
+**StegXtract** is a professional-grade, all-in-one steganography forensics toolkit designed for **CTF competitions** and **digital forensics investigations**. It performs an exhaustive A-to-Z analysis of **image, audio, and video files** to detect, extract, and report any hidden data — no matter how advanced the technique.
 
 Drop in an image, audio, or video file. Get a full forensic report. That's it.
 
-> **14,000+ lines of Python** | **70+ analysis techniques** | **Image + Audio + Video** | **14-section reports** | **Web UI**
+> **14,600+ lines of Python** | **80+ analysis techniques** | **Image + Audio + Video** | **17-section reports** | **Web UI** | **Nuclear Mode**
 
 ---
 
-## ⚡ Feature Matrix (70+ Techniques)
+## ⚡ Feature Matrix (80+ Techniques)
 
 ### 🔬 File-Level Analysis
 | Feature | Description |
@@ -152,15 +152,48 @@ Drop in an image, audio, or video file. Get a full forensic report. That's it.
 | Report Preview | Inline markdown report viewing |
 | Report Download | One-click PDF/MD download |
 
+### 🔬 JPEG DCT Analysis (NEW!)
+| Feature | Description |
+|---------|-------------|
+| JSteg Detection | Chi-square test on AC coefficient LSB pairs |
+| F5 Detection | Histogram shrinkage analysis (zero-coefficient anomaly) |
+| OutGuess Detection | Histogram discontinuity in unused coefficients |
+| Quantization Table Fingerprinting | Known stego-tool signature matching |
+| DCT Histogram Visualization | Auto-generated AC coefficient histogram |
+
+### ☢️ Nuclear Mode (NEW!)
+| Feature | Description |
+|---------|-------------|
+| XOR Brute-Force | All 256 single-byte keys tested on extracted data |
+| Smart Password Generation | Auto-derive from filename, EXIF dates, GPS, dimensions |
+| All-Offset String Extraction | Deep string search at every byte offset |
+| Batch Directory Scanning | `--dir` flag scans all files recursively |
+| Auto-Recommendations | AI-like next-step suggestions based on findings |
+
 ---
 
 ## 📦 Installation
 
+### Quick Install
+
+```bash
+# Kali Linux (one-click)
+git clone https://github.com/ShubhamShinde148/StegXtract.git
+cd StegXtract
+chmod +x scripts/setup_kali.sh && sudo ./scripts/setup_kali.sh
+
+# Windows (PowerShell as Admin)
+git clone https://github.com/ShubhamShinde148/StegXtract.git
+cd StegXtract
+.\scripts\setup_windows.ps1
+
+# Manual pip install
+pip install Pillow numpy scipy fpdf2 colorama matplotlib flask pyyaml
+```
+
 ### Requirements
 - **Python 3.8+**
-- **pip packages**: `Pillow`, `numpy`, `scipy`, `fpdf2`, `colorama`, `matplotlib`
-
-### Quick Install
+- **pip packages**: `Pillow`, `numpy`, `scipy`, `fpdf2`, `colorama`, `matplotlib`, `flask` (for Web UI), `pyyaml`
 
 ```bash
 # Option 1: pip install (recommended)
@@ -225,6 +258,18 @@ python web_ui.py                                     # Open http://localhost:500
 python web_ui.py --port 8080                         # Custom port
 ```
 
+### ☢️ Nuclear Mode (Maximum Brute-Force)
+```bash
+python stegxtract.py challenge.png --nuclear         # XOR brute-force + smart passwords
+python stegxtract.py challenge.jpg --nuclear -w rockyou.txt  # Nuclear + custom wordlist
+```
+
+### 📁 Batch Directory Scanning
+```bash
+python stegxtract.py --dir ./ctf_images/             # Scan all files in directory
+python stegxtract.py --dir ./challenge/ --deep -f pdf # Deep scan batch + PDF reports
+```
+
 ### With Custom Wordlist
 ```bash
 python stegxtract.py challenge.jpg -w /usr/share/wordlists/rockyou.txt
@@ -247,12 +292,19 @@ python stegxtract.py --tools
 
 ### All Options
 ```
-usage: stegxtract.py [-h] [-o OUTPUT] [-f {both,md,pdf}] [-m {quick,normal,deep}]
+usage: stegxtract.py [-h] [-o OUTPUT] [-d DIR] [-f {both,md,pdf}]
+                     [-m {quick,normal,deep,nuclear}]
                      [-w WORDLIST] [--tools] [--no-visual] [--no-external]
-                     [--deep] [--quick] [--version]
+                     [--deep] [--quick] [--nuclear] [--version]
                      [image]
 
 StegXtract 🔍 — Ultimate Steganography CTF Forensics Toolkit
+
+Modes:
+  quick   — Skip slow operations (pixel stats, visual, deep LSB)
+  normal  — Standard analysis (default)
+  deep    — Exhaustive brute-force, all traversals, max analysis
+  nuclear — Everything in deep + XOR brute-force + smart passwords
 ```
 
 ---
@@ -261,9 +313,10 @@ StegXtract 🔍 — Ultimate Steganography CTF Forensics Toolkit
 
 ```
 StegXtract/
-├── stegxtract.py              # CLI entry point
+├── stegxtract.py              # CLI entry point (--dir, --nuclear)
+├── web_ui.py                  # Flask Web UI
 ├── core/
-│   ├── scanner.py             # Master orchestrator (11 scan steps)
+│   ├── scanner.py             # Master orchestrator (15 scan steps)
 │   ├── file_analyzer.py       # Magic bytes, entropy, polyglot, dual-header
 │   ├── metadata_analyzer.py   # EXIF, XMP, IPTC, ICC, thumbnail forensics
 │   ├── string_analyzer.py     # ASCII/Unicode string extraction
@@ -273,13 +326,21 @@ StegXtract/
 │   ├── visual_analyzer.py     # Bit plane images, channel separations
 │   ├── png_analyzer.py        # PNG chunk parsing, CRC validation, IHDR brute-force
 │   ├── jpeg_analyzer.py       # JPEG marker analysis, quantization tables
-│   ├── gif_analyzer.py        # GIF frame analysis, timing data
+│   ├── dct_analyzer.py        # JPEG DCT: JSteg/F5/OutGuess detection (NEW)
+│   ├── gif_analyzer.py        # GIF frame + palette stego analysis
+│   ├── audio_analyzer.py      # WAV/MP3/FLAC spectrogram, DTMF, Morse, LSB
+│   ├── video_analyzer.py      # Video frame extraction + inter-frame stego
 │   ├── embedded_analyzer.py   # File carving and extraction
 │   ├── encoding_detector.py   # 17 encoding decoders with auto-flag detection
-│   └── external_tools.py      # 14 external CLI tool integrations
+│   └── external_tools.py      # 14 tools + smart passwords + XOR brute-force
 ├── report/
-│   ├── md_generator.py        # Professional Markdown report (12 sections)
+│   ├── md_generator.py        # Professional Markdown report (17 sections)
 │   └── pdf_generator.py       # Professional PDF report with embedded images
+├── config/
+│   └── settings.yaml          # Global configuration
+├── scripts/
+│   ├── setup_kali.sh          # One-click Kali/Debian setup
+│   └── setup_windows.ps1      # One-click Windows setup
 ├── utils/
 │   ├── colors.py              # Colored terminal output
 │   └── platform_check.py      # Cross-platform tool detection
@@ -291,18 +352,24 @@ StegXtract/
 
 ## 🏆 Why StegXtract?
 
-| Feature | StegXtract | zsteg | stegsolve | stegseek |
-|---------|-----------|-------|-----------|----------|
-| Multi-format (PNG/JPEG/GIF/BMP) | ✅ | PNG only | ✅ | JPEG only |
-| Chi-Square + RS + SPA | ✅ | ❌ | ❌ | ❌ |
-| 5 pixel traversal orders | ✅ | ❌ | ❌ | ❌ |
-| 17 encoding decoders | ✅ | ❌ | ❌ | ❌ |
-| Professional PDF/MD reports | ✅ | ❌ | ❌ | ❌ |
-| 14 external tool integration | ✅ | ❌ | ❌ | ❌ |
-| Cross-platform (Win + Linux) | ✅ | Linux | Java | Linux |
-| Auto CTF flag detection | ✅ | Partial | ❌ | ❌ |
-| Polyglot detection | ✅ | ❌ | ❌ | ❌ |
-| Entropy anomaly zones | ✅ | ❌ | ❌ | ❌ |
+| Feature | StegXtract v2.1 | zsteg | stegsolve | stegseek | Aperisolve |
+|---------|-----------|-------|-----------|----------|------------|
+| Multi-format (PNG/JPEG/GIF/BMP/Audio/Video) | ✅ | PNG only | ✅ | JPEG only | Images |
+| Chi-Square + RS + SPA | ✅ | ❌ | ❌ | ❌ | ❌ |
+| JPEG DCT Stego (JSteg/F5/OutGuess) | ✅ | ❌ | ❌ | ❌ | ❌ |
+| 5 pixel traversal orders | ✅ | ❌ | ❌ | ❌ | ❌ |
+| 17 encoding decoders | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Nuclear Mode (XOR brute-force) | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Smart Password Generation | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Batch Directory Scanning | ✅ | ❌ | ❌ | ❌ | ❌ |
+| GIF Palette Stego Detection | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Professional PDF/MD reports (17 sections) | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Auto Recommendations | ✅ | ❌ | ❌ | ❌ | ❌ |
+| 14 external tool integration | ✅ | ❌ | ❌ | ❌ | ✅ |
+| Cross-platform (Win + Linux) | ✅ | Linux | Java | Linux | Web |
+| Auto CTF flag detection | ✅ | Partial | ❌ | ❌ | ❌ |
+| Polyglot detection | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Entropy anomaly zones | ✅ | ❌ | ❌ | ❌ | ❌ |
 
 ---
 
