@@ -177,15 +177,11 @@ def progress(current: int, total: int, desc: str = "", bar_len: int = 30) -> str
     pct = int(ratio * 100)
 
     bar = f"{GREEN}{'█' * filled}{RESET}{'░' * empty}"
-    text = f"\r  {BOLD}{desc:24s}{RESET} [{bar}] {BOLD}{pct:>3d}%{RESET}"
+    text = f"  [{current}/{total}] {BOLD}{desc:30s}{RESET} [{bar}] {BOLD}{pct:>3d}%{RESET}"
 
-    sys.stdout.write(text)
+    # One line per step, so findings printed during the step start on a new line.
+    sys.stdout.write(text + "\n")
     sys.stdout.flush()
-
-    # Print newline when complete
-    if current >= total:
-        sys.stdout.write("\n")
-        sys.stdout.flush()
 
     return text
 

@@ -17,6 +17,8 @@ import urllib.parse
 import logging
 from typing import Dict, Any, List, Optional, Union
 
+from utils.flags import find_flags
+
 logger = logging.getLogger("stegxtract.encoding_detector")
 
 # ---------------------------------------------------------------------------
@@ -50,20 +52,6 @@ _ENGLISH_WORDS: frozenset = frozenset({
     "encrypt", "cipher", "plain", "text", "message", "answer", "correct",
     "submit", "capture", "forensic", "binary", "system", "open", "file",
 })
-
-# CTF flag patterns
-_FLAG_REGEXES: List[re.Pattern] = [
-    re.compile(
-        r'[A-Za-z0-9_]{2,20}\{[A-Za-z0-9_@#$%\^&*()\-+=\[\]|\\:;\'",.?/~`! ]{1,200}\}',
-        re.ASCII,
-    ),
-    re.compile(r'flag\{.*?\}', re.IGNORECASE),
-    re.compile(r'ctf\{.*?\}', re.IGNORECASE),
-    re.compile(r'picoctf\{.*?\}', re.IGNORECASE),
-    re.compile(r'htb\{.*?\}', re.IGNORECASE),
-    re.compile(r'thm\{.*?\}', re.IGNORECASE),
-    re.compile(r'flag_\d+'),
-]
 
 # Morse code lookup table
 _MORSE_TO_CHAR: Dict[str, str] = {
@@ -141,12 +129,8 @@ def _english_word_score(text: str) -> float:
 
 
 def _find_flags(text: str) -> List[str]:
-    """Return all CTF flag patterns found in *text*."""
-    flags: List[str] = []
-    for regex in _FLAG_REGEXES:
-        for m in regex.finditer(text):
-            flags.append(m.group())
-    return list(set(flags))
+    """Return all CTF flag patterns found in *text* (shared detector)."""
+    return find_flags(text)
 
 
 def _safe_decode(data: bytes, errors: str = "ignore") -> str:
@@ -719,16 +703,23 @@ class EncodingDetector:
     # 17. Auto-flag detection wrapper
     # ------------------------------------------------------------------
 
-    def _scan_for_flags(self, decoded_results: List[Dict[str, Any]]) -> List[str]:
-        """Scan all decoded results for CTF flag patterns."""
+    # Letter-substitution decoders turn any existing "word{...}" into 25
+    # look-alikes, so their output only counts with a known flag prefix.
+    _SUBSTITUTION_PREFIXES = ("caesar", "rot", "atbash", "reversed", "a1z26", "nato", "morse", "braille")
+
+    def _scan_for_flags(self, decoded_results: List[Dict[str, Any]],
+                        source_texts: Optional[List[str]] = None) -> List[str]:
+        """Scan decoded results for flags that were not already in the input."""
+        source = "\n".join(source_texts or ([self._text] if self._text else []))
+        already = set(find_flags(source))
         all_flags: List[str] = []
         for r in decoded_results:
-            flags = _find_flags(r["decoded_data"])
-            all_flags.extend(flags)
-        # Also scan the original text
-        if self._text:
-            all_flags.extend(_find_flags(self._text))
-        return list(set(all_flags))
+            kind = str(r.get("encoding_type", "")).lower()
+            generic = not kind.startswith(self._SUBSTITUTION_PREFIXES)
+            for f in find_flags(r["decoded_data"], generic=generic):
+                if f not in already and f not in all_flags:
+                    all_flags.append(f)
+        return all_flags
 
     # ------------------------------------------------------------------
     # Public API: analyze()
@@ -786,7 +777,7 @@ class EncodingDetector:
         ))
 
         # Scan all decoded outputs for flags
-        flags_found = self._scan_for_flags(unique_results)
+        flags_found = self._scan_for_flags(unique_results, extracted_strings)
 
         # Build summary
         summary_parts: List[str] = []

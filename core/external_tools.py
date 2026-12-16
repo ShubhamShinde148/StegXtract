@@ -26,6 +26,10 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Set, Tuple
 
+from utils.config import cfg
+from utils.flags import find_flags, printable_ratio
+from utils.wordlist import MINI_WORDLIST, get_wordlist
+
 logger = logging.getLogger("stegxtract.external_tools")
 
 # ---------------------------------------------------------------------------
@@ -64,7 +68,15 @@ DEFAULT_ROCKYOU_PATHS: List[str] = [
     "/usr/share/wordlists/rockyou.txt",
     "/usr/share/seclists/Passwords/Leaked-Databases/rockyou.txt",
     "/opt/wordlists/rockyou.txt",
+    os.path.expanduser("~/wordlists/rockyou.txt"),
+    os.path.expanduser("~/rockyou.txt"),
 ]
+
+_BUILTIN_WORDLIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 "wordlists", "common.txt")
+
+# Password-based tools that start a JVM per attempt are slow; cap their list.
+_SLOW_TOOL_PASSWORD_CAP = 150
 
 # Tools that are Linux-only (Ruby gems, apt packages, Go binaries, etc.)
 LINUX_ONLY_TOOLS = {"zsteg", "stegoveritas", "stegcracker", "foremost", "openstego", "jsteg"}
@@ -121,10 +133,16 @@ class ExternalToolsRunner:
         filepath: str,
         output_dir: Optional[str] = None,
         wordlist_path: Optional[str] = None,
+        scan_results: Optional[Dict[str, Any]] = None,
+        mode: str = "normal",
     ):
         self.filepath: str = os.path.abspath(filepath)
         self.output_dir: str = os.path.abspath(output_dir or "output")
         self.wordlist_path: Optional[str] = wordlist_path
+        self.scan_results: Optional[Dict[str, Any]] = scan_results
+        self.mode: str = mode
+        self.base_timeout: int = max(5, int(cfg("scan.timeout_per_tool", 30) or 30))
+        self._passwords: Optional[List[str]] = None
         self.results: Dict[str, Any] = {}
         self._errors: List[Dict[str, str]] = []
         self._skipped: List[Dict[str, str]] = []
@@ -166,7 +184,15 @@ class ExternalToolsRunner:
             "strings",
         ]
         found: Dict[str, Optional[str]] = {}
+        custom_paths = cfg("tools.tool_paths", {}) or {}
         for name in tool_names:
+            custom = custom_paths.get(name) if isinstance(custom_paths, dict) else None
+            if custom:
+                resolved = custom if os.path.isfile(str(custom)) else shutil.which(str(custom))
+                found[name] = resolved
+                if not resolved:
+                    logger.warning("Configured path for '%s' not found: %s", name, custom)
+                continue
             if _is_windows() and name in LINUX_ONLY_TOOLS:
                 found[name] = None
                 logger.debug("Skipping Linux-only tool '%s' on Windows.", name)
@@ -182,6 +208,64 @@ class ExternalToolsRunner:
     def _is_available(self, tool_name: str) -> bool:
         """Return ``True`` if *tool_name* is available on the system."""
         return self.available_tools.get(tool_name) is not None
+
+    def _exe(self, tool_name: str) -> str:
+        """Resolved executable path (honours ``tools.tool_paths`` in settings)."""
+        return self.available_tools.get(tool_name) or tool_name
+
+    def _t(self, factor: float = 1.0) -> int:
+        """Timeout in seconds: ``scan.timeout_per_tool`` scaled for slow tools."""
+        return int(self.base_timeout * factor)
+
+    # ------------------------------------------------------------------
+    # Password candidates (shared by steghide / outguess / openstego)
+    # ------------------------------------------------------------------
+
+    def password_candidates(self) -> List[str]:
+        """Ordered, de-duplicated passwords to try.
+
+        Order: smart passwords from the file itself, the built-in common
+        list, ``wordlists/common.txt``, then (deep/nuclear) the 600-entry
+        mini wordlist and the user's ``-w`` wordlist (capped by
+        ``passwords.max_wordlist_attempts``), then (nuclear, if enabled)
+        every 4-digit PIN.
+        """
+        if self._passwords is not None:
+            return self._passwords
+        ordered: List[str] = [""]
+        if cfg("passwords.use_smart_passwords", True):
+            ordered.extend(self.generate_smart_passwords(self.scan_results))
+        ordered.extend(COMMON_PASSWORDS)
+        if cfg("passwords.use_builtin_wordlist", True) and os.path.isfile(_BUILTIN_WORDLIST):
+            try:
+                with open(_BUILTIN_WORDLIST, "r", encoding="utf-8", errors="ignore") as fh:
+                    ordered.extend(line.strip() for line in fh)
+            except OSError as exc:
+                logger.debug("Could not read built-in wordlist: %s", exc)
+        deep = self.mode in ("deep", "nuclear")
+        if deep and cfg("passwords.use_builtin_wordlist", True):
+            ordered.extend(MINI_WORDLIST)
+        if self.wordlist_path:
+            cap = int(cfg("passwords.max_wordlist_attempts", 500) or 500)
+            taken = 0
+            for pw in get_wordlist(self.wordlist_path):
+                pw = pw.strip()
+                if pw:
+                    ordered.append(pw)
+                    taken += 1
+                    if taken >= cap:
+                        break
+        if self.mode == "nuclear" and cfg("passwords.four_digit_bruteforce", False):
+            ordered.extend(f"{n:04d}" for n in range(10000))
+
+        seen: Set[str] = set()
+        result: List[str] = []
+        for pw in ordered:
+            if pw not in seen:
+                seen.add(pw)
+                result.append(pw)
+        self._passwords = result
+        return result
 
     # ------------------------------------------------------------------
     # Safe command execution
@@ -307,40 +391,20 @@ class ExternalToolsRunner:
             "errors": [],
         }
 
-        passwords_to_try: List[str] = []
-
-        # 1) Explicit passphrase first
-        if passphrase not in COMMON_PASSWORDS:
-            passwords_to_try.append(passphrase)
-
-        # 2) Common passwords
-        passwords_to_try.extend(COMMON_PASSWORDS)
-
-        # 3) Wordlist (append after common passwords)
-        if self.wordlist_path and os.path.isfile(self.wordlist_path):
-            try:
-                with open(self.wordlist_path, "r", errors="ignore") as fh:
-                    for line in fh:
-                        pw = line.strip()
-                        if pw and pw not in passwords_to_try:
-                            passwords_to_try.append(pw)
-                            # Cap at 500 to avoid extremely long runs
-                            if len(passwords_to_try) >= 500:
-                                break
-            except Exception as exc:
-                result["errors"].append(f"Could not read wordlist: {exc}")
+        candidates = self.password_candidates()
+        passwords_to_try: List[str] = [passphrase] + [p for p in candidates if p != passphrase]
 
         for pw in passwords_to_try:
             result["tried_passwords"] += 1
             out_file = os.path.join(out_dir, f"extracted_{result['tried_passwords']}")
             cmd = [
-                "steghide", "extract",
+                self._exe("steghide"), "extract",
                 "-sf", self.filepath,
                 "-p", pw,
                 "-f",
                 "-xf", out_file,
             ]
-            run = self._run_command(cmd, timeout=30)
+            run = self._run_command(cmd, timeout=self._t(1))
             if run["success"]:
                 result["successful_password"] = pw if pw else "<empty>"
                 if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
@@ -400,8 +464,8 @@ class ExternalToolsRunner:
             return result
 
         out_file = os.path.join(out_dir, "stegseek_output")
-        cmd = ["stegseek", self.filepath, wl, out_file]
-        run = self._run_command(cmd, timeout=120)
+        cmd = [self._exe("stegseek"), self.filepath, wl, out_file]
+        run = self._run_command(cmd, timeout=self._t(4))
 
         combined = run["stdout"] + run["stderr"]
         if run["success"] or os.path.isfile(out_file):
@@ -444,8 +508,8 @@ class ExternalToolsRunner:
             "errors": [],
         }
 
-        cmd = ["zsteg", self.filepath, "--all"]
-        run = self._run_command(cmd, timeout=120)
+        cmd = [self._exe("zsteg"), self.filepath, "--all"]
+        run = self._run_command(cmd, timeout=self._t(4))
         result["raw_output"] = run["stdout"]
 
         if run["success"] and run["stdout"].strip():
@@ -492,8 +556,8 @@ class ExternalToolsRunner:
             "errors": [],
         }
 
-        cmd = ["stegoveritas", self.filepath, "-out", out_dir]
-        run = self._run_command(cmd, timeout=300)
+        cmd = [self._exe("stegoveritas"), self.filepath, "-out", out_dir]
+        run = self._run_command(cmd, timeout=self._t(10))
 
         if run["error"]:
             result["errors"].append(run["error"])
@@ -549,8 +613,8 @@ class ExternalToolsRunner:
 
         # --- 1) Keyless extraction first ---
         out_file = os.path.join(out_dir, "outguess_extracted")
-        cmd = ["outguess", "-r", self.filepath, out_file]
-        run = self._run_command(cmd, timeout=60)
+        cmd = [self._exe("outguess"), "-r", self.filepath, out_file]
+        run = self._run_command(cmd, timeout=self._t(2))
 
         if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
             result["extracted_file"] = out_file
@@ -561,16 +625,15 @@ class ExternalToolsRunner:
             self.results[tool] = result
             return result
 
-        # --- 2) Brute-force with common passwords via -k flag ---
-        passwords_to_try: List[str] = list(COMMON_PASSWORDS)
+        # --- 2) Brute-force with the shared password list via -k flag ---
         # Skip empty string — already covered by keyless attempt
-        passwords_to_try = [pw for pw in passwords_to_try if pw]
+        passwords_to_try = [pw for pw in self.password_candidates() if pw]
 
         for pw in passwords_to_try:
             result["tried_passwords"] += 1
             pw_out = os.path.join(out_dir, f"outguess_pw_{result['tried_passwords']}")
-            cmd = ["outguess", "-k", pw, "-r", self.filepath, pw_out]
-            run = self._run_command(cmd, timeout=30)
+            cmd = [self._exe("outguess"), "-k", pw, "-r", self.filepath, pw_out]
+            run = self._run_command(cmd, timeout=self._t(1))
 
             if os.path.isfile(pw_out) and os.path.getsize(pw_out) > 0:
                 result["extracted_file"] = pw_out
@@ -616,8 +679,8 @@ class ExternalToolsRunner:
             "errors": [],
         }
 
-        cmd = ["jsteg", "reveal", self.filepath, out_file]
-        run = self._run_command(cmd, timeout=60)
+        cmd = [self._exe("jsteg"), "reveal", self.filepath, out_file]
+        run = self._run_command(cmd, timeout=self._t(2))
 
         if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
             result["extracted_file"] = out_file
@@ -657,8 +720,8 @@ class ExternalToolsRunner:
             "errors": [],
         }
 
-        cmd = ["foremost", "-i", self.filepath, "-o", carved_dir]
-        run = self._run_command(cmd, timeout=120)
+        cmd = [self._exe("foremost"), "-i", self.filepath, "-o", carved_dir]
+        run = self._run_command(cmd, timeout=self._t(4))
 
         if run["error"]:
             result["errors"].append(run["error"])
@@ -705,8 +768,8 @@ class ExternalToolsRunner:
             "errors": [],
         }
 
-        cmd = ["exiftool", "-a", "-u", "-g1", self.filepath]
-        run = self._run_command(cmd, timeout=30)
+        cmd = [self._exe("exiftool"), "-a", "-u", "-g1", self.filepath]
+        run = self._run_command(cmd, timeout=self._t(1))
 
         if run["error"]:
             result["errors"].append(run["error"])
@@ -771,8 +834,8 @@ class ExternalToolsRunner:
             "errors": [],
         }
 
-        cmd = ["pngcheck", "-v", self.filepath]
-        run = self._run_command(cmd, timeout=30)
+        cmd = [self._exe("pngcheck"), "-v", self.filepath]
+        run = self._run_command(cmd, timeout=self._t(1))
 
         combined = (run["stdout"] + "\n" + run["stderr"]).strip()
 
@@ -834,8 +897,8 @@ class ExternalToolsRunner:
             "errors": [],
         }
 
-        cmd = ["identify", "-verbose", self.filepath]
-        run = self._run_command(cmd, timeout=30)
+        cmd = [self._exe("identify"), "-verbose", self.filepath]
+        run = self._run_command(cmd, timeout=self._t(1))
 
         if run["error"]:
             result["errors"].append(run["error"])
@@ -897,8 +960,8 @@ class ExternalToolsRunner:
             self.results[tool] = result
             return result
 
-        cmd = ["stegcracker", self.filepath, wl]
-        run = self._run_command(cmd, timeout=300)
+        cmd = [self._exe("stegcracker"), self.filepath, wl]
+        run = self._run_command(cmd, timeout=self._t(10))
 
         combined = run["stdout"] + run["stderr"]
 
@@ -957,8 +1020,8 @@ class ExternalToolsRunner:
 
         # --- 1) Passwordless extraction first ---
         out_file = os.path.join(out_dir, "openstego_extracted")
-        cmd = ["openstego", "extract", "-sf", self.filepath, "-xf", out_file]
-        run = self._run_command(cmd, timeout=60)
+        cmd = [self._exe("openstego"), "extract", "-sf", self.filepath, "-xf", out_file]
+        run = self._run_command(cmd, timeout=self._t(2))
 
         if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
             result["extracted_file"] = out_file
@@ -969,19 +1032,22 @@ class ExternalToolsRunner:
             self.results[tool] = result
             return result
 
-        # --- 2) Brute-force with common passwords ---
-        passwords_to_try = [pw for pw in COMMON_PASSWORDS if pw]
+        # --- 2) Brute-force with the shared password list ---
+        # openstego starts a JVM per attempt, so the list is capped outside deep modes.
+        passwords_to_try = [pw for pw in self.password_candidates() if pw]
+        if self.mode not in ("deep", "nuclear"):
+            passwords_to_try = passwords_to_try[:_SLOW_TOOL_PASSWORD_CAP]
 
         for pw in passwords_to_try:
             result["tried_passwords"] += 1
             pw_out = os.path.join(out_dir, f"openstego_pw_{result['tried_passwords']}")
             cmd = [
-                "openstego", "extract",
+                self._exe("openstego"), "extract",
                 "-sf", self.filepath,
                 "-xf", pw_out,
                 "--password", pw,
             ]
-            run = self._run_command(cmd, timeout=30)
+            run = self._run_command(cmd, timeout=self._t(1))
 
             if os.path.isfile(pw_out) and os.path.getsize(pw_out) > 0:
                 result["extracted_file"] = pw_out
@@ -1029,8 +1095,8 @@ class ExternalToolsRunner:
         }
 
         # First, run a scan (no extraction) to list signatures
-        scan_cmd = ["binwalk", self.filepath]
-        scan_run = self._run_command(scan_cmd, timeout=60)
+        scan_cmd = [self._exe("binwalk"), self.filepath]
+        scan_run = self._run_command(scan_cmd, timeout=self._t(2))
         if scan_run["stdout"].strip():
             for line in scan_run["stdout"].splitlines():
                 line = line.strip()
@@ -1040,8 +1106,8 @@ class ExternalToolsRunner:
                     result["scan_results"].append(line)
 
         # Now extract
-        extract_cmd = ["binwalk", "-e", self.filepath, "--directory", out_dir]
-        extract_run = self._run_command(extract_cmd, timeout=120)
+        extract_cmd = [self._exe("binwalk"), "-e", self.filepath, "--directory", out_dir]
+        extract_run = self._run_command(extract_cmd, timeout=self._t(4))
 
         if extract_run["error"]:
             result["errors"].append(extract_run["error"])
@@ -1093,8 +1159,8 @@ class ExternalToolsRunner:
         raw_strings: List[str] = []
 
         if self._is_available(tool) and not _is_windows():
-            cmd = ["strings", "-a", "-n", "4", self.filepath]
-            run = self._run_command(cmd, timeout=30)
+            cmd = [self._exe("strings"), "-a", "-n", "4", self.filepath]
+            run = self._run_command(cmd, timeout=self._t(1))
             if run["stdout"]:
                 raw_strings = run["stdout"].splitlines()
             if run["error"]:
@@ -1111,9 +1177,13 @@ class ExternalToolsRunner:
         result["all_strings"] = raw_strings[:2000]
 
         # Look for interesting patterns
+        result["flags_found"] = []
+        for s in raw_strings:
+            for fl in find_flags(s):
+                if fl not in result["flags_found"]:
+                    result["flags_found"].append(fl)
+
         interesting_patterns = [
-            (re.compile(r"flag\{[^}]+\}", re.IGNORECASE), "Flag pattern"),
-            (re.compile(r"ctf\{[^}]+\}", re.IGNORECASE), "CTF flag"),
             (re.compile(r"https?://\S+", re.IGNORECASE), "URL"),
             (re.compile(r"[A-Za-z0-9+/]{20,}={0,2}"), "Possible Base64"),
             (re.compile(r"password\s*[:=]\s*\S+", re.IGNORECASE), "Password reference"),
@@ -1285,7 +1355,24 @@ class ExternalToolsRunner:
         if scan_results:
             meta = scan_results.get('metadata_analysis', {})
             if isinstance(meta, dict):
-                exif = meta.get('exif_data', {})
+                exif = (meta.get('exif') or meta.get('exif_analysis', {}).get('exif')
+                        or meta.get('exif_data') or {})
+                # Comments / text chunks often carry the password in CTFs
+                texts: List[str] = []
+                comments = meta.get('comments', {})
+                if isinstance(comments, dict):
+                    texts.extend(str(v) for v in comments.values())
+                fs = scan_results.get('format_specific', {})
+                if isinstance(fs, dict):
+                    texts.extend(str(c) for c in fs.get('comments', []) or [])
+                    for t in fs.get('metadata_texts', []) or []:
+                        if isinstance(t, dict):
+                            texts.append(str(t.get('value', '')))
+                for t in texts:
+                    t = t.strip()
+                    if 0 < len(t) <= 40:
+                        smart.append(t)
+                    smart.extend(w for w in re.findall(r"[A-Za-z0-9_@!#$-]{4,30}", t)[:10])
                 if isinstance(exif, dict):
                     for key in ('Software', 'Make', 'Model', 'Artist',
                                 'Copyright', 'ImageDescription', 'XPAuthor'):
@@ -1304,7 +1391,7 @@ class ExternalToolsRunner:
                                 smart.append(digits[:8][::-1])  # reverse
                                 smart.append(digits[6:8] + digits[4:6] + digits[:4])  # DDMMYYYY
                     # GPS
-                    gps = meta.get('gps_info', {})
+                    gps = meta.get('gps') or meta.get('gps_info') or {}
                     if isinstance(gps, dict):
                         lat = gps.get('latitude')
                         lon = gps.get('longitude')
@@ -1315,17 +1402,20 @@ class ExternalToolsRunner:
                         if lat is not None and lon is not None:
                             smart.append(f"{round(float(lat),2)},{round(float(lon),2)}")
 
-            # Image dimensions
-            fa = scan_results.get('file_analysis', {})
-            if isinstance(fa, dict):
-                w = fa.get('width') or fa.get('image_width')
-                h = fa.get('height') or fa.get('image_height')
-                if w and h:
-                    smart.append(str(w))
-                    smart.append(str(h))
-                    smart.append(f"{w}x{h}")
-                    smart.append(f"{w}{h}")
-                    smart.append(str(w * h))
+        # Image dimensions
+        w = h = None
+        try:
+            from PIL import Image
+            with Image.open(self.filepath) as im:
+                w, h = im.size
+        except Exception:
+            pass
+        if w and h:
+            smart.append(str(w))
+            smart.append(str(h))
+            smart.append(f"{w}x{h}")
+            smart.append(f"{w}{h}")
+            smart.append(str(w * h))
 
         # Deduplicate, remove empties
         seen = set()
@@ -1360,43 +1450,93 @@ class ExternalToolsRunner:
         if not data or len(data) < 4:
             return []
 
-        results = []
-        sample = data[:512]  # Analyse first 512 bytes
-        flag_patterns = [
-            re.compile(rb'(?:flag|ctf|key|secret|hack|pwn)\{', re.IGNORECASE),
-            re.compile(rb'FLAG\{[^}]+\}'),
-        ]
+        import numpy as np
 
-        for key in range(256):
-            decoded = bytes(b ^ key for b in sample)
-            # Check printable ratio
-            printable = sum(1 for b in decoded if 32 <= b <= 126)
-            ratio = printable / len(decoded)
+        results: List[Dict[str, Any]] = []
+        sample = data[:4096]
+        arr = np.frombuffer(sample, dtype=np.uint8)
 
-            is_flag = any(pat.search(decoded) for pat in flag_patterns)
+        from .encoding_detector import _english_word_score
 
-            if ratio > 0.7 or is_flag:
-                try:
-                    text = decoded.decode('ascii', errors='replace')
-                except Exception:
-                    text = decoded.decode('latin-1', errors='replace')
+        def _entry(key_bytes: bytes, decoded: bytes) -> Optional[Dict[str, Any]]:
+            ratio = printable_ratio(decoded)
+            # 255 keys of random-looking output: only trust known flag prefixes.
+            flags = find_flags(decoded, generic=False)
+            if ratio <= 0.85 and not flags:
+                return None
+            text = "".join(chr(b) if 32 <= b <= 126 else "." for b in decoded[:200])
+            # Many keys map bytes into the printable range; words separate real text.
+            english = _english_word_score(decoded[:2048].decode("latin-1"))
+            return {
+                'key': key_bytes[0] if len(key_bytes) == 1 else key_bytes.hex(),
+                'key_hex': "0x" + key_bytes.hex(),
+                'key_length': len(key_bytes),
+                'decoded_text': text,
+                'confidence': 100 if flags else int(40 * ratio + 60 * english),
+                'is_flag': bool(flags),
+                'flags': flags,
+                'printable_ratio': round(ratio, 3),
+                'english_score': round(english, 3),
+            }
 
-                confidence = int(ratio * 100)
-                if is_flag:
-                    confidence = 100
+        # Single-byte keys (0x00 is the identity, skip it)
+        for key in range(1, 256):
+            e = _entry(bytes([key]), (arr ^ key).astype(np.uint8).tobytes())
+            if e:
+                results.append(e)
 
-                results.append({
-                    'key': key,
-                    'key_hex': f'0x{key:02x}',
-                    'decoded_text': text[:200],
-                    'confidence': confidence,
-                    'is_flag': is_flag,
-                    'printable_ratio': round(ratio, 3),
-                })
+        # Repeating 2-4 byte keys: pick each key byte independently by how
+        # text-like its column decodes (letters/space score highest).
+        if cfg("nuclear.xor_multibyte", True) and len(sample) >= 16:
+            table = np.arange(256, dtype=np.uint8)
+            score_lut = np.zeros(256, dtype=np.float64)
+            score_lut[32:127] = 1.0
+            for c in b"etaoinshrdlu ETAOINSHRDLU_{}":
+                score_lut[c] = 2.0
+            for klen in (2, 3, 4):
+                key = bytearray()
+                for j in range(klen):
+                    col = arr[j::klen]
+                    scores = [score_lut[(col ^ table[k])].sum() for k in range(256)]
+                    key.append(int(np.argmax(scores)))
+                if len(set(key)) == 1:
+                    continue  # same as a single-byte key
+                kb = bytes(key)
+                full_key = np.frombuffer((kb * (len(arr) // klen + 1))[:len(arr)], dtype=np.uint8)
+                e = _entry(kb, (arr ^ full_key).tobytes())
+                if e:
+                    results.append(e)
 
-        # Sort by confidence descending
-        results.sort(key=lambda x: x['confidence'], reverse=True)
+        # Flags first, then the most text-like decodings
+        results.sort(key=lambda x: (x['is_flag'], x['confidence'], x['english_score']), reverse=True)
         return results[:max_results]
+
+    @staticmethod
+    def _tool_hits(tool_name: str, r: Dict[str, Any]) -> List[str]:
+        """Return human-readable results that mean the tool found something."""
+        hits: List[str] = []
+        for key in ("successful_password", "cracked_passphrase"):
+            if r.get(key):
+                hits.append(f"password: {r[key]}")
+        for key in ("extracted_file", "output_file"):
+            if r.get(key):
+                hits.append(f"extracted → {r[key]}")
+        if tool_name in ("steghide",) and r.get("extracted_files"):
+            hits.extend(f"extracted → {p}" for p in r["extracted_files"][:5])
+        if tool_name == "foremost" and r.get("carved_files"):
+            hits.append(f"carved {len(r['carved_files'])} file(s) → {r.get('output_dir')}")
+        if tool_name == "binwalk":
+            sigs = [s for s in r.get("scan_results", [])
+                    if not re.match(r"^0\s", s) and "Zlib compressed data" not in s]
+            hits.extend(sigs[:5])
+        if tool_name == "zsteg":
+            hits.extend(line for line in r.get("findings", [])
+                        if ("text:" in line or "file:" in line) and "No significant" not in line)
+        if tool_name == "strings":
+            hits.extend(f"flag: {f}" for f in r.get("flags_found", []))
+        if tool_name in ("exiftool", "identify", "pngcheck"):
+            hits.extend(f for f in r.get("findings", []) if f.startswith("[!]"))
+        return hits[:20]
 
     # ------------------------------------------------------------------
     # Main analyze
@@ -1426,6 +1566,15 @@ class ExternalToolsRunner:
             - ``all_findings`` — flat list of all findings across tools
         """
         self.run_all()
+
+        # Mark tools that actually recovered something. Every runner also
+        # writes "nothing found" lines into "findings", so those alone are
+        # not a success.
+        for tool_name, tool_result in self.results.items():
+            hits = self._tool_hits(tool_name, tool_result)
+            tool_result["hits"] = hits
+            if hits and tool_result.get("status") == "ran":
+                tool_result["status"] = "success"
 
         # Flatten all findings
         all_findings: List[str] = []

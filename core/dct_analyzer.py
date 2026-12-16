@@ -1,6 +1,6 @@
 """
-StegXtract v2.1 — JPEG DCT Steganography Analyzer
-====================================================
+StegXtract — JPEG DCT Steganography Analyzer
+=============================================
 
 Detects JPEG-specific steganography by analyzing DCT (Discrete Cosine
 Transform) coefficients. Identifies embedding by JSteg, F5, OutGuess,
@@ -315,12 +315,32 @@ class DCTAnalyzer:
         coefficients that would have been in the compressed stream.
         """
         with Image.open(self.filepath) as img:
-            # Convert to YCbCr (JPEG's native color space)
+            # Ask the decoder for YCbCr directly: skipping the RGB round trip
+            # keeps the luminance values the IDCT produced.
+            try:
+                img.draft("YCbCr", img.size)
+            except Exception:
+                pass
             if img.mode == "RGBA":
                 img = img.convert("RGB")
-            ycbcr = img.convert("YCbCr")
-            y_channel = np.array(ycbcr)[:, :, 0].astype(np.float64)
+            if img.mode == "L":
+                y_channel = np.array(img).astype(np.float64)
+            else:
+                y_channel = np.array(img.convert("YCbCr"))[:, :, 0].astype(np.float64)
 
+        self._y_channel = y_channel
+        quantized = self._quantize_blocks(y_channel)
+        self._blocks = quantized
+
+        # Separate DC (index [0,0]) and AC coefficients
+        self._dc_coefficients = quantized[:, 0, 0].ravel()
+
+        # AC coefficients: everything except [0,0] in zigzag order
+        flat = quantized.reshape(quantized.shape[0], 64)
+        self._ac_coefficients = flat[:, ZIGZAG_ORDER[1:]].ravel().astype(np.int32)
+
+    def _quantize_blocks(self, y_channel: np.ndarray) -> np.ndarray:
+        """DCT-transform 8x8 luminance blocks and quantize with the file's table."""
         h, w = y_channel.shape
         # Crop to multiple of 8
         h8 = (h // 8) * 8
@@ -345,22 +365,9 @@ class DCTAnalyzer:
         if self._quant_tables:
             qt = self._quant_tables[0]  # Luminance table
             qt_safe = np.where(qt == 0, 1, qt)  # Avoid division by zero
-            quantized = np.round(dct_blocks / qt_safe).astype(np.int32)
-        else:
-            # No QT found, use raw DCT (less accurate but still useful)
-            quantized = np.round(dct_blocks).astype(np.int32)
-
-        # Separate DC (index [0,0]) and AC coefficients
-        self._dc_coefficients = quantized[:, 0, 0].ravel()
-
-        # AC coefficients: everything except [0,0] in zigzag order
-        ac_list = []
-        for block in quantized:
-            flat = block.ravel()
-            # Skip DC (zigzag index 0 = position [0,0])
-            ac_list.extend(flat[ZIGZAG_ORDER[1:]].tolist())
-
-        self._ac_coefficients = np.array(ac_list, dtype=np.int32)
+            return np.round(dct_blocks / qt_safe).astype(np.int32)
+        # No QT found, use raw DCT (less accurate but still useful)
+        return np.round(dct_blocks).astype(np.int32)
 
     @staticmethod
     def _build_dct_matrix(n: int) -> np.ndarray:
@@ -466,55 +473,71 @@ class DCTAnalyzer:
         """
         result: Dict[str, Any] = {
             "detected": False,
-            "zero_ratio_anomaly": False,
-            "expected_zero_ratio": 0.0,
+            "beta_estimate": 0.0,
+            "per_mode_beta": {},
             "actual_zero_ratio": 0.0,
             "confidence": 0,
             "details": "",
         }
 
         ac = self._ac_coefficients
-        if len(ac) < 100:
+        blocks = getattr(self, "_blocks", None)
+        y = getattr(self, "_y_channel", None)
+        if len(ac) < 100 or blocks is None or y is None or blocks.shape[0] < 64:
             result["details"] = "Insufficient coefficients"
             return result
+        result["actual_zero_ratio"] = round(float(np.mean(ac == 0)), 4)
 
-        total = len(ac)
-        zero_count = int(np.sum(ac == 0))
-        actual_ratio = zero_count / total
-
-        result["actual_zero_ratio"] = round(actual_ratio, 4)
-
-        # Estimate expected zero ratio from quantization table
-        # Higher quality → fewer zeros, lower quality → more zeros
+        # Coefficients here are recomputed from decoded pixels. With very small
+        # quantization steps (quality above ~85) the rounding error swamps the
+        # 0/1/2 histogram the estimator relies on, and clean photos score high.
+        # F5 writes quality-80 files by default (steps of 4-5 at these modes).
         if self._quant_tables:
             qt = self._quant_tables[0]
-            mean_q = float(np.mean(qt))
-            # Empirical formula: expected_zero_ratio ≈ 0.5 + 0.3 * log(mean_q) / log(100)
-            expected = 0.5 + 0.3 * np.log(mean_q + 1) / np.log(100)
-            expected = np.clip(expected, 0.3, 0.95)
-        else:
-            expected = 0.65  # Default for quality ~75
+            low_steps = min(qt[0, 1], qt[1, 0], qt[1, 1])
+            result["low_frequency_q_step"] = float(low_steps)
+            if low_steps < 4:
+                result["details"] = (
+                    f"Skipped: JPEG quality too high for calibration (q-step {low_steps:.0f} < 4); "
+                    "F5 output is normally quality ~80."
+                )
+                result["applicable"] = False
+                return result
+        result["applicable"] = True
 
-        result["expected_zero_ratio"] = round(float(expected), 4)
+        # Calibration (Fridrich, Goljan & Hogea 2002): cropping 4 pixels breaks
+        # the 8x8 grid, and re-quantizing gives an estimate of the cover histogram.
+        cal = self._quantize_blocks(y[4:, 4:])
+        betas = {}
+        for (r, c) in ((0, 1), (1, 0), (1, 1)):
+            obs = np.abs(blocks[:, r, c])
+            ref = np.abs(cal[:, r, c])
+            h0, h1 = float(np.sum(obs == 0)), float(np.sum(obs == 1))
+            c0, c1, c2 = (float(np.sum(ref == k)) * obs.size / max(ref.size, 1) for k in (0, 1, 2))
+            denom = c1 * c1 + (c2 - c1) ** 2
+            if denom <= 0:
+                continue
+            beta = (c1 * (h0 - c0) + (h1 - c1) * (c2 - c1)) / denom
+            betas[f"{r}{c}"] = round(float(beta), 4)
+        if not betas:
+            result["details"] = "Low-frequency coefficients too sparse for calibration"
+            return result
 
-        # F5 causes INCREASE in zero ratio beyond expected
-        anomaly = actual_ratio - expected
+        beta = float(max(0.0, min(1.0, float(np.mean(list(betas.values()))))))
+        result["beta_estimate"] = round(beta, 4)
+        result["per_mode_beta"] = betas
 
-        if anomaly > 0.08:  # 8% more zeros than expected
+        # Clean quality-80 photos estimate up to ~0.17 here, so 0.25 is the cut.
+        if beta > 0.25:
             result["detected"] = True
-            result["zero_ratio_anomaly"] = True
-            result["confidence"] = min(int(50 + anomaly * 300), 90)
+            result["confidence"] = min(int(40 + beta * 100), 90)
             result["details"] = (
-                f"Zero-coefficient ratio ({actual_ratio:.3f}) is {anomaly:.3f} higher than "
-                f"expected ({expected:.3f}). This histogram shrinkage pattern is consistent "
-                f"with F5 matrix encoding."
+                f"Calibrated histogram estimate beta={beta:.3f}: low-frequency AC coefficients "
+                f"shrank toward zero, consistent with F5 embedding."
             )
-        elif anomaly > 0.03:
-            result["confidence"] = int(30 + anomaly * 200)
-            result["details"] = f"Slight zero-coefficient elevation (anomaly={anomaly:.3f}), possibly F5"
         else:
-            result["confidence"] = max(0, int(anomaly * 100))
-            result["details"] = f"Zero ratio normal (actual={actual_ratio:.3f}, expected={expected:.3f})"
+            result["confidence"] = int(beta * 100)
+            result["details"] = f"Calibrated F5 estimate beta={beta:.3f} (no shrinkage detected)"
 
         return result
 
@@ -550,14 +573,31 @@ class DCTAnalyzer:
             result["details"] = "Histogram too sparse"
             return result
 
-        # Compute first-order differences
-        diffs = np.diff(hist.astype(np.float64))
+        # Only well-populated bins carry signal; the sparse tails (counts of
+        # 0-10) zigzag by chance in every image. Natural histograms fall off
+        # monotonically on each side of zero, so look at |c| >= 1 per side.
+        populated = hist >= 50
+        zero_idx = hist_range  # bin index of coefficient 0
+        sides = []
+        right = hist[zero_idx + 1:][populated[zero_idx + 1:]]
+        left = hist[:zero_idx][populated[:zero_idx]][::-1]
+        for side in (left, right):
+            if side.size >= 6:
+                sides.append(side.astype(np.float64))
+        if not sides:
+            result["details"] = "Too few populated histogram bins for OutGuess test"
+            return result
 
-        # OutGuess correction creates step-function patterns:
-        # sudden jumps followed by sudden drops in consecutive bins
-        # Measure: count sign changes in differences (high = suspicious)
-        sign_changes = np.sum(np.abs(np.diff(np.sign(diffs))) > 0)
-        expected_changes = len(diffs) * 0.5  # Random expectation
+        sign_changes = 0
+        n_diffs = 0
+        diffs_all = []
+        for side in sides:
+            d = np.diff(side)
+            diffs_all.append(d)
+            sign_changes += int(np.sum(np.abs(np.diff(np.sign(d))) > 0))
+            n_diffs += d.size
+        diffs = np.concatenate(diffs_all)
+        expected_changes = n_diffs * 0.5  # Random expectation
 
         discontinuity = sign_changes / max(expected_changes, 1)
         result["histogram_discontinuity"] = round(float(discontinuity), 4)

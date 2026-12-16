@@ -1,41 +1,49 @@
 # ============================================================
-# StegXtract v2.1 — Global Settings
+# StegXtract v2.2 — Global Settings
 # ============================================================
+# Loaded on every run. Override per run with:
+#   python stegxtract.py image.png --config my_settings.yaml
+# or set the STEGXTRACT_CONFIG environment variable.
+# Command-line flags always win over these values.
 
 # Scan defaults
 scan:
   default_mode: normal          # quick | normal | deep | nuclear
-  default_format: both          # md | pdf | both
-  max_file_size_mb: 100         # Skip files larger than this
-  timeout_per_tool: 30          # Seconds before killing external tool
+  default_format: both          # md | pdf | json | both | all
+  max_file_size_mb: 100         # Files larger than this are skipped (0 = no limit)
+  timeout_per_tool: 30          # Seconds per external tool call; slow tools
+                                # (stegseek, zsteg, binwalk) get 2-10x this
+  flag_prefixes: []             # Extra flag formats, e.g. [MYCTF, ACME]
 
 # Output
 output:
-  default_dir: output           # Relative to scan target
+  default_dir: output           # Base folder for reports (relative to current directory)
   save_visual: true             # Generate bit plane / channel images
-  save_histograms: true         # Generate statistical histograms
+  extract_archives: true        # Unpack carved ZIP/GZIP/BZIP2 files and search them
+  max_archive_extract_mb: 50    # Stop unpacking after this many MB (zip-bomb guard)
 
 # External tools
 tools:
   use_external: true            # Set false to skip all external CLI tools
-  tool_paths: {}                # Custom paths: e.g., steghide: /usr/local/bin/steghide
+  tool_paths: {}                # Custom paths, e.g. steghide: C:/tools/steghide.exe
 
-# Password brute-force
+# Password brute-force (steghide / outguess / openstego)
 passwords:
-  use_smart_passwords: true     # Generate from filename/metadata
-  use_builtin_wordlist: true    # Use wordlists/common.txt
-  max_wordlist_attempts: 500    # Cap for external wordlist
-  four_digit_bruteforce: false  # Try 0000-9999 (nuclear mode only)
+  use_smart_passwords: true     # Try passwords derived from filename/metadata
+  use_builtin_wordlist: true    # Try wordlists/common.txt
+  max_wordlist_attempts: 500    # Cap for a custom wordlist (-w)
+  four_digit_bruteforce: false  # Also try 0000-9999 (nuclear mode only, slow)
 
 # Reporting
 report:
   include_recommendations: true
-  include_confidence_scores: true
-  max_report_preview_chars: 5000
+  max_report_preview_chars: 5000   # Web UI report preview length
 
 # Nuclear mode settings
 nuclear:
-  xor_bruteforce: true          # Try all 256 single-byte XOR keys
-  xor_multibyte: true           # Try 2-byte XOR with frequency analysis
-  all_offset_strings: true      # Extract strings at every offset
-  base64_decode_all: true       # Base64-decode all extracted strings
+  xor_bruteforce: true          # Try all 256 single-byte XOR keys on appended data
+  xor_multibyte: true           # Also try 2-byte repeating XOR keys
+
+# Web UI
+web:
+  allow_nuclear: false          # Allow nuclear mode from the browser (slow, CPU heavy)

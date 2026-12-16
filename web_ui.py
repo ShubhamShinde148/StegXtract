@@ -1,46 +1,74 @@
 """
-StegXtract v2.0 — Web UI
-=========================
+StegXtract — Web UI
+====================
 
-Flask-based web frontend for StegXtract with drag-and-drop file upload,
-real-time scan progress, and inline report viewing.
+Flask-based web frontend for StegXtract with drag-and-drop file upload
+and inline report viewing.
 
 Usage:
-    python web_ui.py              # Start on http://localhost:5000
-    python web_ui.py --port 8080  # Custom port
+    python web_ui.py                      # http://127.0.0.1:5000 (this machine only)
+    python web_ui.py --port 8080          # Custom port
+    python web_ui.py --host 0.0.0.0       # Expose on the network (no authentication!)
+
+Security notes:
+- Binds to 127.0.0.1 by default. The UI has no login, so only expose it on
+  networks you trust.
+- Uploaded file names are sanitised, modes/formats are validated, external
+  tools are never run, and nuclear mode is off unless allowed.
+- Reports are downloaded by scan ID; no file paths are accepted from clients.
 """
 
 import os
 import sys
-import json
 import uuid
 import argparse
 import threading
-from datetime import datetime
 
 # Add parent to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
     from flask import Flask, request, jsonify, send_file, render_template_string
+    from werkzeug.utils import secure_filename
 except ImportError:
     print("Flask not installed. Install with: pip install flask")
     print("Then run: python web_ui.py")
     sys.exit(1)
 
-from core.scanner import StegXtractScanner
-from report.md_generator import MarkdownReportGenerator
-from report.pdf_generator import PDFReportGenerator
+from utils.config import load_config, cfg
+from utils.version import __version__
+from core.scanner import StegXtractScanner, FileTooLargeError
+from stegxtract import SUPPORTED_EXTENSIONS, write_reports
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100MB max upload
 
-UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
-OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
+OUTPUT_DIR = os.path.join(BASE_DIR, "output", "web")
 
-# Active scans tracking
-active_scans = {}
+WEB_MODES = ["quick", "normal", "deep"]
+WEB_FORMATS = ["both", "md", "pdf", "json", "all"]
+DOWNLOAD_KINDS = {"md": "text/markdown", "pdf": "application/pdf", "json": "application/json"}
+
+# scan_id -> {"md": path, "pdf": path, "json": path}; only these files can be downloaded
+REPORTS = {}
+REPORTS_LOCK = threading.Lock()
+# Scans are CPU heavy; refuse extra requests instead of queueing them.
+SCAN_SLOTS = threading.BoundedSemaphore(2)
+
+
+def configure_app() -> None:
+    """Apply settings that depend on the loaded configuration."""
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    limit_mb = cfg("scan.max_file_size_mb", 100) or 0
+    app.config["MAX_CONTENT_LENGTH"] = int(float(limit_mb) * 1024 * 1024) if limit_mb else None
+    if cfg("web.allow_nuclear", False) and "nuclear" not in WEB_MODES:
+        WEB_MODES.append("nuclear")
+
+
+# Defaults for "flask run" / WSGI imports; main() reconfigures after --config.
+configure_app()
 
 # ---------------------------------------------------------------------------
 # HTML Template (Single Page App — no external deps)
@@ -52,7 +80,7 @@ HTML_TEMPLATE = r"""
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>StegXtract v2.0 — Web Scanner</title>
+    <title>StegXtract v{{ version }} — Web Scanner</title>
     <style>
         :root {
             --bg-primary: #0a0e17;
@@ -247,14 +275,14 @@ HTML_TEMPLATE = r"""
 <body>
     <div class="container">
         <div class="header">
-            <h1>&#x1F50D; StegXtract v2.0</h1>
+            <h1>&#x1F50D; StegXtract v{{ version }}</h1>
             <p class="subtitle">Ultimate Steganography CTF Forensics Toolkit</p>
             <div class="badge-row">
                 <span class="badge">&#x1F5BC; Image</span>
                 <span class="badge">&#x1F50A; Audio</span>
                 <span class="badge">&#x1F3AC; Video</span>
-                <span class="badge">&#x1F4CA; 60+ Techniques</span>
-                <span class="badge">&#x1F4C4; PDF + MD Reports</span>
+                <span class="badge">&#x1F6A9; Flag Detection</span>
+                <span class="badge">&#x1F4C4; PDF + MD + JSON Reports</span>
             </div>
         </div>
 
@@ -283,6 +311,7 @@ HTML_TEMPLATE = r"""
                         <option value="normal">Normal (Recommended)</option>
                         <option value="quick">Quick (Fast)</option>
                         <option value="deep">Deep (Maximum)</option>
+                        {% if allow_nuclear %}<option value="nuclear">Nuclear (Slow)</option>{% endif %}
                     </select>
                 </div>
                 <div class="option-group">
@@ -291,6 +320,8 @@ HTML_TEMPLATE = r"""
                         <option value="both">PDF + Markdown</option>
                         <option value="pdf">PDF Only</option>
                         <option value="md">Markdown Only</option>
+                        <option value="json">JSON Only</option>
+                        <option value="all">PDF + Markdown + JSON</option>
                     </select>
                 </div>
             </div>
@@ -324,9 +355,12 @@ HTML_TEMPLATE = r"""
 
             <div class="findings-list" id="findingsList"></div>
 
+            <div class="findings-list" id="flagsList"></div>
+
             <div class="download-row">
                 <a class="dl-btn md" id="dlMd" style="display:none">&#x1F4DD; Download Markdown Report</a>
                 <a class="dl-btn pdf" id="dlPdf" style="display:none">&#x1F4C4; Download PDF Report</a>
+                <a class="dl-btn md" id="dlJson" style="display:none">&#x1F9FE; Download JSON Report</a>
             </div>
 
             <h3 style="margin: 1rem 0 0.5rem;">&#x1F4CB; Report Preview</h3>
@@ -338,7 +372,7 @@ HTML_TEMPLATE = r"""
         </div>
 
         <div class="footer">
-            StegXtract v2.0 &mdash; by Shubham Shinde &bull;
+            StegXtract v{{ version }} &mdash; by Shubham Shinde &bull;
             <a href="https://github.com/ShubhamShinde148/StegXtract" style="color: var(--accent); text-decoration:none;">GitHub</a>
         </div>
     </div>
@@ -411,13 +445,22 @@ HTML_TEMPLATE = r"""
                 document.getElementById('progressBar').style.width = '100%';
                 document.getElementById('progressStatus').textContent = 'Complete!';
 
-                if (!resp.ok) { const err = await resp.json(); alert('Scan failed: ' + (err.error || 'Unknown error')); resetUI(); return; }
+                if (!resp.ok) {
+                    let msg = 'HTTP ' + resp.status;
+                    try { const err = await resp.json(); msg = err.error || msg; } catch (e) {}
+                    alert('Scan failed: ' + msg); resetUI(); return;
+                }
 
                 const data = await resp.json();
                 setTimeout(() => showResults(data), 500);
             } catch (err) {
                 clearInterval(progressInterval);
-                alert('Scan failed: ' + err.message);
+                // fetch() reports a dropped connection only as "Failed to fetch".
+                const lost = err instanceof TypeError;
+                alert(lost
+                    ? 'Lost connection to the StegXtract server. It may have stopped or restarted; '
+                      + 'start it again with "python web_ui.py" and retry.'
+                    : 'Scan failed: ' + err.message);
                 resetUI();
             }
         }
@@ -437,32 +480,56 @@ HTML_TEMPLATE = r"""
             vb.textContent = verdict;
             vb.className = 'verdict-banner ' + (verdict.includes('CRITICAL') ? 'stego' : verdict.includes('SUSPICIOUS') ? 'suspicious' : 'clean');
 
+            // All text from the scan comes from an untrusted file, so it is
+            // inserted with textContent, never innerHTML.
+            function el(tag, cls, text) {
+                const e = document.createElement(tag);
+                if (cls) e.className = cls;
+                if (text !== undefined) e.textContent = text;
+                return e;
+            }
+
             // Findings grid
             const fc = data.findings_count || {};
             const grid = document.getElementById('findingsGrid');
-            grid.innerHTML = '';
+            grid.replaceChildren();
             [['critical','CRITICAL','\uD83D\uDD34'],['high','HIGH','\uD83D\uDFE0'],['medium','MEDIUM','\uD83D\uDFE1'],['low','LOW','\uD83D\uDD35'],['info','INFO','\u26AA']].forEach(([k,l,e]) => {
-                grid.innerHTML += `<div class="finding-card ${k}"><div class="count">${fc[k]||0}</div><div class="label">${e} ${l}</div></div>`;
+                const card = el('div', 'finding-card ' + k);
+                card.append(el('div', 'count', String(fc[k] || 0)), el('div', 'label', e + ' ' + l));
+                grid.append(card);
+            });
+
+            // Flags
+            const flagsEl = document.getElementById('flagsList');
+            flagsEl.replaceChildren();
+            (data.flags || []).forEach(f => {
+                const item = el('div', 'finding-item critical');
+                const body = el('div');
+                body.append(el('div', 'finding-title', '\uD83D\uDEA9 ' + f.flag),
+                            el('div', 'finding-detail', 'Found in: ' + (f.sources || []).join(', ')));
+                item.append(body);
+                flagsEl.append(item);
             });
 
             // Findings list
             const fl = document.getElementById('findingsList');
-            fl.innerHTML = '';
+            fl.replaceChildren();
             (data.findings || []).forEach(f => {
-                fl.innerHTML += `<div class="finding-item ${f.severity||''}"><div><div class="finding-title">${f.title||''}</div><div class="finding-detail">${f.detail||''}</div></div></div>`;
+                const sev = ['critical','high','medium','low','info'].includes(f.severity) ? f.severity : 'info';
+                const item = el('div', 'finding-item ' + sev);
+                const body = el('div');
+                body.append(el('div', 'finding-title', '[' + sev.toUpperCase() + '] ' + (f.title || '')),
+                            el('div', 'finding-detail', f.detail || ''));
+                item.append(body);
+                fl.append(item);
             });
 
-            // Downloads
-            if (data.md_path) {
-                const btn = document.getElementById('dlMd');
-                btn.style.display = 'block';
-                btn.href = '/api/download?path=' + encodeURIComponent(data.md_path);
-            }
-            if (data.pdf_path) {
-                const btn = document.getElementById('dlPdf');
-                btn.style.display = 'block';
-                btn.href = '/api/download?path=' + encodeURIComponent(data.pdf_path);
-            }
+            // Downloads (by scan id; the server never accepts file paths)
+            const dl = data.downloads || {};
+            [['md','dlMd'],['pdf','dlPdf'],['json','dlJson']].forEach(([kind, id]) => {
+                const btn = document.getElementById(id);
+                if (dl[kind]) { btn.style.display = 'block'; btn.href = dl[kind]; }
+            });
 
             // Report preview
             document.getElementById('reportPreview').textContent = data.report_preview || 'No report preview available';
@@ -475,6 +542,7 @@ HTML_TEMPLATE = r"""
             document.getElementById('resultsSection').style.display = 'none';
             document.getElementById('dlMd').style.display = 'none';
             document.getElementById('dlPdf').style.display = 'none';
+            document.getElementById('dlJson').style.display = 'none';
         }
     </script>
 </body>
@@ -489,7 +557,14 @@ HTML_TEMPLATE = r"""
 @app.route("/")
 def index():
     """Serve the main web UI."""
-    return render_template_string(HTML_TEMPLATE)
+    return render_template_string(HTML_TEMPLATE, version=__version__,
+                                  allow_nuclear="nuclear" in WEB_MODES)
+
+
+@app.errorhandler(413)
+def too_large(_exc):
+    limit = cfg("scan.max_file_size_mb", 100)
+    return jsonify({"error": f"File too large (limit {limit} MB, see scan.max_file_size_mb)"}), 413
 
 
 @app.route("/api/scan", methods=["POST"])
@@ -499,21 +574,29 @@ def api_scan():
         return jsonify({"error": "No file uploaded"}), 400
 
     file = request.files["file"]
-    if file.filename == "":
+    if not file.filename:
         return jsonify({"error": "Empty filename"}), 400
 
     mode = request.form.get("mode", "normal")
     report_format = request.form.get("format", "both")
+    if mode not in WEB_MODES:
+        return jsonify({"error": f"Invalid mode '{mode}'. Allowed: {', '.join(WEB_MODES)}"}), 400
+    if report_format not in WEB_FORMATS:
+        return jsonify({"error": f"Invalid format '{report_format}'. Allowed: {', '.join(WEB_FORMATS)}"}), 400
 
-    # Save uploaded file
-    scan_id = str(uuid.uuid4())[:8]
-    filename = file.filename
-    safe_name = f"{scan_id}_{filename}"
-    filepath = os.path.join(UPLOAD_DIR, safe_name)
-    file.save(filepath)
+    # Never trust the client's file name: strip paths and odd characters.
+    filename = secure_filename(file.filename) or "upload"
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        return jsonify({"error": f"Unsupported file type '{ext or '(none)'}'"}), 400
 
+    if not SCAN_SLOTS.acquire(blocking=False):
+        return jsonify({"error": "Server busy: another scan is running, try again shortly"}), 429
+
+    scan_id = uuid.uuid4().hex[:12]
+    filepath = os.path.join(UPLOAD_DIR, f"{scan_id}_{filename}")
     try:
-        # Run scan
+        file.save(filepath)
         base_name = os.path.splitext(filename)[0]
         output_dir = os.path.join(OUTPUT_DIR, f"{scan_id}_{base_name}")
 
@@ -521,28 +604,14 @@ def api_scan():
             filepath=filepath,
             output_dir=output_dir,
             mode=mode,
-            no_visual=True,  # Skip visual for web (saves time)
-            no_external=True,  # Skip external tools for web safety
+            no_visual=True,    # Skip visual for web (saves time)
+            no_external=True,  # Never run external programs on uploads
         )
         results = scanner.scan()
-
-        # Generate reports
-        md_path = ""
-        pdf_path = ""
-
-        if report_format in ("both", "md"):
-            try:
-                md_gen = MarkdownReportGenerator(results, filepath, output_dir)
-                md_path = md_gen.generate()
-            except Exception:
-                pass
-
-        if report_format in ("both", "pdf"):
-            try:
-                pdf_gen = PDFReportGenerator(results, filepath, output_dir)
-                pdf_path = pdf_gen.generate()
-            except Exception:
-                pass
+        paths = write_reports(results, filepath, output_dir, report_format)
+        md_path = paths.get("md", "")
+        with REPORTS_LOCK:
+            REPORTS[scan_id] = paths
 
         # Build verdict
         total = sum(scanner.findings_count.values())
@@ -562,87 +631,90 @@ def api_scan():
         if md_path and os.path.isfile(md_path):
             try:
                 with open(md_path, "r", encoding="utf-8", errors="replace") as f:
-                    report_preview = f.read()[:5000]
-            except Exception:
+                    report_preview = f.read()[:int(cfg("report.max_report_preview_chars", 5000) or 5000)]
+            except OSError:
                 pass
-
-        # Collect key findings for display
-        findings = []
-        # LSB findings
-        lsb = results.get("lsb_analysis", {})
-        if isinstance(lsb, dict):
-            for ext_item in lsb.get("successful_extractions", []):
-                if isinstance(ext_item, dict):
-                    findings.append({
-                        "severity": "high",
-                        "title": f"LSB Payload: {ext_item.get('plane', '')}",
-                        "detail": str(ext_item.get("preview", ""))[:100],
-                    })
-
-        # Pixel analysis
-        pix = results.get("pixel_analysis", {})
-        if isinstance(pix, dict):
-            for sig in pix.get("stego_signals", []):
-                findings.append({"severity": "high", "title": "Statistical Anomaly", "detail": str(sig)[:100]})
-
-        # Flags
-        for section_name, section_data in results.items():
-            if isinstance(section_data, dict):
-                for flag in section_data.get("flags_found", []):
-                    findings.append({"severity": "critical", "title": "CTF Flag Found!", "detail": str(flag)})
 
         return jsonify({
             "success": True,
+            "scan_id": scan_id,
             "filename": filename,
             "duration": scanner.scan_duration,
             "mode": mode,
             "verdict": verdict,
             "findings_count": scanner.findings_count,
-            "findings": findings[:20],
-            "md_path": md_path,
-            "pdf_path": pdf_path,
+            "findings": scanner.findings[:50],
+            "flags": results.get("flags_summary", []),
+            "downloads": {kind: f"/api/download/{scan_id}/{kind}" for kind in paths},
             "report_preview": report_preview,
         })
 
+    except FileTooLargeError as e:
+        return jsonify({"error": str(e)}), 413
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        app.logger.exception("Scan failed")
+        return jsonify({"error": f"Scan failed: {e}"}), 500
     finally:
-        # Clean up upload
+        SCAN_SLOTS.release()
         try:
             os.remove(filepath)
         except OSError:
             pass
 
 
-@app.route("/api/download")
-def api_download():
-    """Download a generated report file."""
-    path = request.args.get("path", "")
+@app.route("/api/download/<scan_id>/<kind>")
+def api_download(scan_id, kind):
+    """Download a report produced by a scan in this server session."""
+    if kind not in DOWNLOAD_KINDS:
+        return jsonify({"error": "Unknown report type"}), 404
+    with REPORTS_LOCK:
+        path = REPORTS.get(scan_id, {}).get(kind)
     if not path or not os.path.isfile(path):
-        return jsonify({"error": "File not found"}), 404
-    # Security: only allow files in output dir
-    abs_path = os.path.abspath(path)
-    abs_output = os.path.abspath(OUTPUT_DIR)
-    if not abs_path.startswith(abs_output):
+        return jsonify({"error": "Report not found"}), 404
+    # Defence in depth: the stored path must still be inside OUTPUT_DIR.
+    abs_path = os.path.realpath(path)
+    abs_output = os.path.realpath(OUTPUT_DIR)
+    if os.path.commonpath([abs_path, abs_output]) != abs_output:
         return jsonify({"error": "Access denied"}), 403
-    return send_file(abs_path, as_attachment=True)
+    return send_file(abs_path, as_attachment=True, mimetype=DOWNLOAD_KINDS[kind])
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
 def main():
     parser = argparse.ArgumentParser(description="StegXtract Web UI")
-    parser.add_argument("--host", default="0.0.0.0", help="Host to bind (default: 0.0.0.0)")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="Host to bind (default: 127.0.0.1; use 0.0.0.0 to expose on the network)")
     parser.add_argument("--port", type=int, default=5000, help="Port to bind (default: 5000)")
-    parser.add_argument("--debug", action="store_true", help="Enable debug mode")
+    parser.add_argument("--config", metavar="FILE", help="Settings YAML to load on top of config/settings.yaml")
+    parser.add_argument("--allow-nuclear", action="store_true", help="Allow nuclear mode from the browser")
+    parser.add_argument("--debug", action="store_true",
+                        help="Enable Flask debug mode (only allowed when bound to localhost)")
     args = parser.parse_args()
 
+    load_config(args.config)
+    configure_app()
+    if args.allow_nuclear and "nuclear" not in WEB_MODES:
+        WEB_MODES.append("nuclear")
+
+    if args.host not in _LOCAL_HOSTS:
+        print(f"  [!] Binding to {args.host}: anyone who can reach this port can upload files "
+              "and run scans. There is no authentication.")
+        if args.debug:
+            # The Werkzeug debugger allows arbitrary code execution from the browser.
+            print("  [!] --debug refused on a non-local host (the debugger allows remote code execution).")
+            args.debug = False
+
+    shown_host = "localhost" if args.host in _LOCAL_HOSTS else args.host
     print(f"""
   ╔══════════════════════════════════════════════════╗
-  ║  StegXtract v2.0 — Web UI                       ║
-  ║  http://localhost:{args.port}                        ║
+  ║  StegXtract v{__version__} — Web UI
+  ║  http://{shown_host}:{args.port}
   ╠══════════════════════════════════════════════════╣
   ║  Drag & drop any image/audio/video file          ║
   ║  Press Ctrl+C to stop                            ║

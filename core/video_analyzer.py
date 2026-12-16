@@ -1,6 +1,6 @@
 """
-StegXtract v2.0 — Video Frame Steganography Analyzer
-======================================================
+StegXtract — Video Frame Steganography Analyzer
+================================================
 
 Extracts key frames from GIF/MP4/AVI/MKV/WebM video files and runs
 per-frame stego analysis. Supports frame differencing to detect
@@ -21,6 +21,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image
 
+from utils.flags import find_flags, leading_text
+
 logger = logging.getLogger("StegXtract.VideoAnalyzer")
 
 # ---------------------------------------------------------------------------
@@ -28,15 +30,6 @@ logger = logging.getLogger("StegXtract.VideoAnalyzer")
 # ---------------------------------------------------------------------------
 
 VIDEO_EXTENSIONS = {".gif", ".mp4", ".avi", ".mkv", ".webm", ".mov", ".flv"}
-
-FLAG_PATTERNS = [
-    re.compile(rb"flag\{[^\}]+\}", re.IGNORECASE),
-    re.compile(rb"ctf\{[^\}]+\}", re.IGNORECASE),
-    re.compile(rb"key\{[^\}]+\}", re.IGNORECASE),
-    re.compile(rb"secret\{[^\}]+\}", re.IGNORECASE),
-    re.compile(rb"FLAG-[\w-]+", re.IGNORECASE),
-]
-
 
 class VideoAnalyzer:
     """Video steganography analysis — frame extraction and per-frame stego detection.
@@ -344,19 +337,15 @@ class VideoAnalyzer:
                 probs = counts[counts > 0] / counts.sum()
                 frame_result["lsb_entropy"] = float(-np.sum(probs * np.log2(probs)))
 
-            # Check for readable text
-            null_idx = raw.find(b"\x00")
-            candidate = raw[:null_idx] if 4 < null_idx < 512 else raw[:256]
-            text = candidate.decode("utf-8", errors="replace")
-            printable_ratio = sum(1 for c in text if c.isprintable()) / max(len(text), 1)
-            if printable_ratio > 0.7 and len(text.strip()) > 4:
+            # Readable text must start the stream and look like text
+            # (raw bytes are checked; replacement characters do not count).
+            text = leading_text(raw[:4096], min_len=8)
+            if text:
                 frame_result["readable_text"] = text.strip()[:200]
 
-            # Check for flags
-            for pattern in FLAG_PATTERNS:
-                for match in pattern.finditer(raw[:1024]):
-                    frame_result["readable_text"] = match.group().decode("utf-8", errors="replace")
-                    break
+            frame_result["flags"] = find_flags(raw[:65536])
+            if frame_result["flags"]:
+                frame_result["readable_text"] = frame_result["flags"][0]
 
             results.append(frame_result)
 
@@ -482,14 +471,8 @@ class VideoAnalyzer:
         return found
 
     def _search_flags(self) -> List[str]:
-        """Search for CTF flag patterns in raw bytes."""
-        flags = []
-        for pattern in FLAG_PATTERNS:
-            for match in pattern.finditer(self._raw_bytes):
-                flag = match.group().decode("utf-8", errors="replace")
-                if flag not in flags:
-                    flags.append(flag)
-        return flags
+        """Search for CTF flag patterns in raw bytes (shared detector)."""
+        return find_flags(self._raw_bytes)
 
     # ------------------------------------------------------------------ #
     #  Metadata                                                            #

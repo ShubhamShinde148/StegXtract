@@ -25,10 +25,12 @@ env/
 Thumbs.db
 desktop.ini
 
-# StegXtract output
+# StegXtract output (reports, carved files, web uploads)
 output/
-*.pdf
-*.md
+uploads/
+report_*.md
+report_*.pdf
+report_*.json
 
 # Test images
 test_images/

@@ -56,12 +56,15 @@ class PixelAnalyzer:
     # -- Thresholds (class-level so they can be overridden) -------------------
     CHI_SQUARE_CLEAN_THRESHOLD: float = 0.05
     CHI_SQUARE_STEGO_THRESHOLD: float = 0.95
-    RS_STEGO_THRESHOLD: float = 0.05  # deviation ratio between R/S under M and -M
+    # RS / SPA / WS estimate the embedded fraction (0-1). Clean natural images
+    # typically estimate below 0.05 but can reach ~0.09 in one channel, so a
+    # channel needs > 0.10 to vote "likely_stego" (0.05-0.10 is inconclusive).
+    RS_STEGO_THRESHOLD: float = 0.10
     UNIQUE_COLOR_SUSPICIOUS_RATIO: float = 0.95  # fraction of max possible colours
     ENTROPY_HIGH_THRESHOLD: float = 7.9  # per-channel, max is 8.0
     HISTOGRAM_SPIKE_ZSCORE: float = 6.0  # z-score to flag individual bin spikes
-    SPA_STEGO_THRESHOLD: float = 0.05  # estimated message length fraction
-    WS_BIAS_THRESHOLD: float = 0.02  # weighted stego bias threshold
+    SPA_STEGO_THRESHOLD: float = 0.10
+    WS_STEGO_THRESHOLD: float = 0.10
 
     def __init__(self, image_path: Union[str, Path]) -> None:
         self.image_path = Path(image_path).resolve()
@@ -156,6 +159,8 @@ class PixelAnalyzer:
                     hist_std = float(np.std(nonzero_hist))
                     if hist_std > 0:
                         z_scores = (hist.astype(np.float64) - hist_mean) / hist_std
+                        # 0 and 255 spike naturally in clipped highlights/shadows.
+                        z_scores[[0, 255]] = 0.0
                         spike_bins = np.where(z_scores > self.HISTOGRAM_SPIKE_ZSCORE)[0]
                         if 0 < spike_bins.size <= 8:
                             result["anomalies"].append(
@@ -300,55 +305,57 @@ class PixelAnalyzer:
         stego_votes = 0
 
         # Standard mask from Fridrich et al.: [0, 1, 1, 0]
-        # For group_size != 4, tile the pattern [0, 1] and keep standard form
-        if group_size == 4:
-            mask_m = np.array([0, 1, 1, 0], dtype=np.int8)
-        else:
-            # Generalize: [0, 1, 1, 0, 0, 1, 1, 0, ...]
-            base = np.array([0, 1, 1, 0], dtype=np.int8)
-            repeats = (group_size + 3) // 4
-            mask_m = np.tile(base, repeats)[:group_size]
-
+        base = np.array([0, 1, 1, 0], dtype=np.int8)
+        mask_m = np.tile(base, (group_size + 3) // 4)[:group_size]
         mask_neg_m = -mask_m
 
         for idx, ch_name in enumerate(self._channels):
-            channel_data = self._get_channel(idx).ravel()
+            channel_2d = self._get_channel(idx)
 
-            # Trim to a multiple of group_size
-            n = (channel_data.size // group_size) * group_size
-            if n < group_size * 2:
+            # Non-overlapping horizontal groups inside each row
+            cols = (channel_2d.shape[1] // group_size) * group_size
+            if cols == 0 or channel_2d.shape[0] * (cols // group_size) < 64:
                 results["channels"][ch_name] = {
                     "verdict": "inconclusive",
                     "reason": "image too small for RS analysis",
                 }
                 continue
-
-            groups = channel_data[:n].reshape(-1, group_size).astype(np.int16)
+            groups = channel_2d[:, :cols].reshape(-1, group_size).astype(np.int16)
+            total_groups = groups.shape[0]
 
             rm, sm, um = self._rs_count_vectorized(groups, mask_m)
             r_neg_m, s_neg_m, u_neg_m = self._rs_count_vectorized(groups, mask_neg_m)
+            # Same counts on the image with every LSB flipped (Fridrich's p=1 point)
+            flipped = groups ^ 1
+            rm1, sm1, _ = self._rs_count_vectorized(flipped, mask_m)
+            rn1, sn1, _ = self._rs_count_vectorized(flipped, mask_neg_m)
 
-            total_groups = groups.shape[0]
+            rm_f, sm_f = rm / total_groups, sm / total_groups
+            r_neg_f, s_neg_f = r_neg_m / total_groups, s_neg_m / total_groups
 
-            # Estimate message length p̂ using Fridrich et al. formulae
-            rm_f = rm / total_groups
-            sm_f = sm / total_groups
-            r_neg_f = r_neg_m / total_groups
-            s_neg_f = s_neg_m / total_groups
-
-            # Quadratic estimator (simplified linear form)
+            # Fridrich, Goljan & Du (2001) quadratic: 2(d1+d0)z^2 + (d-0 - d-1 - d1 - 3d0)z + d0 - d-0 = 0
             d0 = rm_f - sm_f
-            d1 = r_neg_f - s_neg_f
+            d1 = (rm1 - sm1) / total_groups
+            dn0 = r_neg_f - s_neg_f
+            dn1 = (rn1 - sn1) / total_groups
+            a = 2.0 * (d1 + d0)
+            b = dn0 - dn1 - d1 - 3.0 * d0
+            c = d0 - dn0
 
-            estimated_length = 0.0
-            if abs(d0 + d1) > 1e-10:
-                p_hat = (d0 - d1) / (2.0 * (d0 + d1))
-                estimated_length = max(0.0, min(1.0, p_hat))
+            z = 0.0
+            if abs(a) > 1e-12:
+                disc = max(b * b - 4.0 * a * c, 0.0)
+                roots = [(-b + math.sqrt(disc)) / (2.0 * a), (-b - math.sqrt(disc)) / (2.0 * a)]
+                z = min(roots, key=abs)
+            elif abs(b) > 1e-12:
+                z = -c / b
+            p_hat = z / (z - 0.5) if abs(z - 0.5) > 1e-12 else 1.0
+            estimated_length = float(max(0.0, min(1.0, p_hat)))
 
             if estimated_length > self.RS_STEGO_THRESHOLD:
                 verdict = "likely_stego"
                 stego_votes += 1
-            elif estimated_length > 0.01:
+            elif estimated_length > self.RS_STEGO_THRESHOLD / 2:
                 verdict = "inconclusive"
             else:
                 verdict = "clean"
@@ -403,126 +410,29 @@ class PixelAnalyzer:
         for idx, ch_name in enumerate(self._channels):
             channel_2d = self._get_channel(idx)
 
-            # Flatten row-wise, take horizontally adjacent pairs
-            flat = channel_2d.ravel().astype(np.int16)
-            n_pairs = flat.size // 2
-            if n_pairs < 100:
+            if channel_2d.shape[0] < 2 or channel_2d.shape[1] < 2 or channel_2d.size < 200:
                 results["channels"][ch_name] = {
                     "verdict": "inconclusive",
                     "reason": "insufficient pixels for SPA",
                 }
                 continue
 
-            # Form pairs: (x_0, x_1), (x_2, x_3), ...
-            pairs = flat[:n_pairs * 2].reshape(-1, 2)
-            u = pairs[:, 0]
-            v = pairs[:, 1]
-
-            # Compute pair categories (vectorized)
-            diff = np.abs(u - v)
-
-            # Close pairs: |u - v| = 1 (values differ by exactly 1)
-            close_mask = diff == 1
-
-            # For the trace, we need pairs where floor(u/2) == floor(v/2)
-            # These are "trace pairs" — same even-odd group
-            trace_mask = (u >> 1) == (v >> 1)
-
-            # Count the four types needed for the quadratic:
-            # P: pairs with u/2 == v/2 (same bin after >> 1)
-            # Q: pairs with |u-v| == 1 and u/2 != v/2
-            # Specifically for the Dumitrescu et al. estimator:
-
-            # D_n: number of pairs where u == v (equal pairs)
-            d_n = int(np.sum(u == v))
-
-            # C_n: close pairs |u - v| == 1 and u//2 == v//2
-            #   i.e., (2k, 2k+1) or (2k+1, 2k) pairs
-            c_n = int(np.sum(close_mask & trace_mask))
-
-            # For the full SPA estimator, we use the histogram-based approach.
-            # Build the 256-bin histogram for each value
-            hist = np.bincount(flat[:n_pairs * 2], minlength=256).astype(np.float64)
-
-            # Pair counts from the histogram (expected under no embedding)
-            h_even = hist[0::2]  # h[0], h[2], ..., h[254]
-            h_odd = hist[1::2]   # h[1], h[3], ..., h[255]
-
-            # Transition matrix approach:
-            # Count pairs (u, v) where both are even, both odd, mixed
-            u_even = (u % 2 == 0)
-            v_even = (v % 2 == 0)
-
-            # EE: both even, OO: both odd, EO: even-odd, OE: odd-even
-            n_ee = int(np.sum(u_even & v_even))
-            n_oo = int(np.sum(~u_even & ~v_even))
-            n_eo = int(np.sum(u_even & ~v_even))
-            n_oe = int(np.sum(~u_even & v_even))
-
-            # SPA quadratic: solve for p (embedding rate)
-            # Under LSB replacement with rate p:
-            #   D_p = D_0 * (1-p)^2 + C_0 * p * (1-p)
-            #   C_p = C_0 * (1-2p+2p^2) + 2*D_0*p*(1-p)
-            # We observe D_n and C_n. With simplification:
-            # The key relationship:  2*(D_n - C_n/2) ≈ (1-2p)*2*(D_0 - C_0/2)
-            # Simplified estimator:
-            # Using the standard SPA formula from the paper:
-
-            # X = number of close pairs where trace_mask holds
-            # Y = number of equal pairs
-            # The SPA estimate: p ≈ 1 - (Y / X) if X > 0
-
-            # More robust: use the full quadratic from the histogram
-            # Build expected pair counts under no embedding
-            # Sum_k h[2k]*(h[2k]-1)/2 + h[2k+1]*(h[2k+1]-1)/2 -> expected equal pairs
-            # Sum_k h[2k]*h[2k+1] -> expected close pairs
-
-            expected_equal = float(np.sum(h_even * (h_even - 1) / 2.0 +
-                                          h_odd * (h_odd - 1) / 2.0))
-            expected_close = float(np.sum(h_even * h_odd))
-
-            # Normalized
-            total_possible = n_pairs
-            d_ratio = d_n / total_possible if total_possible > 0 else 0.0
-            c_ratio = c_n / total_possible if total_possible > 0 else 0.0
-
-            # SPA quadratic estimator:
-            # a*p^2 + b*p + c = 0
-            # where a = (D_n + C_n)/2, b = -(2*D_n + C_n), c = D_n - expected
-            # Simplified: use the Dumitrescu-Wu-Wang beta estimator
-            # beta = (C_n - D_n) / (C_n + D_n) if C_n + D_n > 0
-
-            sum_dc = d_n + c_n
-            estimated_length = 0.0
-            if sum_dc > 0:
-                # Beta estimator: in a clean image, D_n >> C_n is unusual
-                # Under embedding rate p: D_n decreases, C_n changes
-                # Use the finite-sample corrected formula:
-                # p_hat ≈ 1 - sqrt(D_n / max(expected_equal, 1))
-                if expected_equal > 0 and d_n <= expected_equal:
-                    p_hat = 1.0 - math.sqrt(d_n / expected_equal)
-                    estimated_length = max(0.0, min(1.0, p_hat))
-                elif expected_equal > 0:
-                    # D_n > expected_equal → likely clean (natural variation)
-                    estimated_length = 0.0
+            estimated_length, (n_x, n_y, n_z, n_wz, n_pairs) = self._spa_estimate(channel_2d)
 
             if estimated_length > self.SPA_STEGO_THRESHOLD:
                 verdict = "likely_stego"
                 stego_votes += 1
-            elif estimated_length > 0.01:
+            elif estimated_length > self.SPA_STEGO_THRESHOLD / 2:
                 verdict = "inconclusive"
             else:
                 verdict = "clean"
 
             results["channels"][ch_name] = {
-                "equal_pairs": d_n,
-                "close_pairs": c_n,
-                "expected_equal_pairs": round(expected_equal, 2),
-                "expected_close_pairs": round(expected_close, 2),
-                "parity_counts": {
-                    "EE": n_ee, "OO": n_oo, "EO": n_eo, "OE": n_oe,
-                },
-                "total_pairs": int(n_pairs),
+                "X": n_x,
+                "Y": n_y,
+                "Z_equal_pairs": n_z,
+                "W_plus_Z": n_wz,
+                "total_pairs": n_pairs,
                 "estimated_message_length": round(estimated_length, 6),
                 "verdict": verdict,
             }
@@ -538,6 +448,38 @@ class PixelAnalyzer:
             results["overall_verdict"] = "inconclusive"
 
         return results
+
+    @staticmethod
+    def _spa_estimate(channel_2d: np.ndarray) -> Tuple[float, Tuple[int, int, int, int, int]]:
+        """Sample Pairs estimate of the LSB-replacement fraction for one channel.
+
+        Uses all horizontally and vertically adjacent pairs and solves the
+        Dumitrescu-Wu-Wang quadratic
+        ``(W+Z)/2 p^2 + (2X - |P|) p + (Y - X) = 0`` for its smaller root.
+        Returns ``(estimate, (X, Y, Z, W+Z, |P|))``.
+        """
+        x = channel_2d.astype(np.int32)
+        u = np.concatenate([x[:, :-1].ravel(), x[:-1, :].ravel()])
+        v = np.concatenate([x[:, 1:].ravel(), x[1:, :].ravel()])
+        n_pairs = int(u.size)
+        v_even = (v & 1) == 0
+        n_x = int(np.sum((v_even & (u < v)) | (~v_even & (u > v))))
+        n_y = int(np.sum((v_even & (u > v)) | (~v_even & (u < v))))
+        n_z = int(np.sum(u == v))
+        n_wz = int(np.sum((u >> 1) == (v >> 1)))  # W + Z: pairs in the same trace {2k, 2k+1}
+
+        a = n_wz / 2.0
+        b = 2.0 * n_x - n_pairs
+        c = float(n_y - n_x)
+        estimate = 0.0
+        if a > 0:
+            disc = b * b - 4.0 * a * c
+            if disc >= 0:
+                roots = [(-b + math.sqrt(disc)) / (2.0 * a), (-b - math.sqrt(disc)) / (2.0 * a)]
+                estimate = float(max(0.0, min(1.0, min(roots))))
+            else:
+                estimate = 1.0  # no real root: statistics match a fully embedded channel
+        return estimate, (n_x, n_y, n_z, n_wz, n_pairs)
 
     def sliding_chi_square(self, window_size: int = 1000) -> Dict[str, Any]:
         """Sliding-window chi-square analysis to locate embedding boundaries.
@@ -565,6 +507,8 @@ class PixelAnalyzer:
             channel_data = self._get_channel(idx).ravel()
             n_pixels = channel_data.size
 
+            # Larger windows on large images keep the per-window test stable.
+            window_size = max(window_size, n_pixels // 100)
             if n_pixels < window_size * 2:
                 results["channels"][ch_name] = {
                     "verdict": "inconclusive",
@@ -635,16 +579,43 @@ class PixelAnalyzer:
                             high_region_end = transition_point + window_size
                             break
 
-                # Check if mostly high p-values → full embedding
-                high_fraction = float(np.mean(pv_array > 0.5))
-                if high_fraction > 0.7:
+                # Sequential embedders fill pixels from the start, so a payload
+                # shows up as a leading run of high p-values followed by low ones.
+                high = pv_array > 0.5
+                last_high = -1
+                gap = 0
+                for i_win, flag in enumerate(high):
+                    if flag:
+                        last_high = i_win
+                        gap = 0
+                    else:
+                        gap += 1
+                        if gap > 1:  # allow single-window dips inside the run
+                            break
+                run = last_high + 1
+                rest = high[run:]
+                high_fraction = float(np.mean(high))
+                transition_point = None
+                high_region_end = None
+                verdict = "clean"
+                if high_fraction >= 0.95:
                     verdict = "likely_stego"
                     stego_votes += 1
-                elif high_fraction > 0.3:
-                    verdict = "partial_embedding"
-                    stego_votes += 1
-                else:
-                    verdict = "clean"
+                elif run >= 3 and (rest.size == 0 or float(np.mean(rest)) < 0.35):
+                    # Smooth areas (e.g. sky at the top) also give high p-values,
+                    # so confirm with SPA: embedded rows should estimate near 1,
+                    # the rows after the cutoff near 0.
+                    cut = int(starts[min(run, len(starts) - 1)])
+                    ch2d = self._get_channel(idx)
+                    cut_row = cut // max(ch2d.shape[1], 1)
+                    if 2 <= cut_row <= ch2d.shape[0] - 2:
+                        before, _ = self._spa_estimate(ch2d[:cut_row])
+                        after, _ = self._spa_estimate(ch2d[cut_row:])
+                        if before > 0.5 and after < self.SPA_STEGO_THRESHOLD:
+                            verdict = "partial_embedding"
+                            stego_votes += 1
+                            transition_point = cut
+                            high_region_end = cut
             else:
                 verdict = "inconclusive"
 
@@ -666,23 +637,26 @@ class PixelAnalyzer:
         else:
             results["overall_verdict"] = "clean"
 
+        cutoffs = [c.get("transition_point") for c in results["channels"].values()
+                   if c.get("verdict") == "partial_embedding" and c.get("transition_point")]
+        results["embedding_cutoff_detected"] = bool(cutoffs)
+        results["estimated_cutoff_pixel"] = int(np.median(cutoffs)) if cutoffs else None
+
         return results
 
     def weighted_stego_detection(self) -> Dict[str, Any]:
-        """Weighted Stego (WS) detection for LSB matching (±1 embedding).
+        """Weighted Stego (WS) estimate of the LSB-replacement payload.
 
-        Unlike LSB replacement (which only sets the LSB), LSB matching adds or
-        subtracts 1 to achieve the target bit. This creates a detectable bias
-        in even→odd vs odd→even transitions among adjacent pixels.
-
-        The WS estimator analyzes the relationship between pixel values and
-        their neighbors to detect this bias.
+        Each pixel is compared with a prediction from its four neighbours.
+        In a cover image the prediction error is unrelated to pixel parity;
+        LSB replacement pushes odd pixels down and even pixels up relative
+        to the prediction, and the weighted sum of that bias estimates the
+        embedded fraction directly.
 
         Returns
         -------
         dict
-            Per-channel bias measurements, estimated detection confidence,
-            and verdict.
+            Per-channel ``estimated_message_length`` (0-1) and verdict.
         """
         results: Dict[str, Any] = {"channels": {}, "overall_verdict": "clean"}
         stego_votes = 0
@@ -698,90 +672,49 @@ class PixelAnalyzer:
                 }
                 continue
 
-            # Analyze adjacent pixel transitions
-            x = flat[:-1]
-            y = flat[1:]
+            s = channel_2d.astype(np.float64)
+            if s.shape[0] < 3 or s.shape[1] < 3:
+                results["channels"][ch_name] = {
+                    "verdict": "inconclusive",
+                    "reason": "image too small for WS detection",
+                }
+                continue
 
-            # Parity of each pixel
-            x_even = (x % 2 == 0)
-            y_even = (y % 2 == 0)
+            # Weighted Stego (Fridrich & Goljan 2004, Ker & Boehme 2008):
+            # p = 2 * sum w_i (s_i - s̄_i)(s_i - ŝ_i) / sum w_i, with s̄ = LSB-flipped
+            # pixel, ŝ = mean of the 4 neighbours and w = 1 / (5 + local variance).
+            centre = s[1:-1, 1:-1]
+            nbrs = np.stack([s[:-2, 1:-1], s[2:, 1:-1], s[1:-1, :-2], s[1:-1, 2:]])
+            pred = nbrs.mean(axis=0)
+            local_var = nbrs.var(axis=0)
+            weights = 1.0 / (5.0 + local_var)
+            # Saturated pixels cannot be flipped symmetrically; leave them out.
+            usable = (centre > 0) & (centre < 255)
+            parity_sign = np.where(centre.astype(np.int16) & 1, 1.0, -1.0)  # s - s̄
+            w = weights[usable]
+            ws_estimate = 0.0
+            if w.size and w.sum() > 0:
+                ws_estimate = float(2.0 * np.sum(w * parity_sign[usable] * (centre - pred)[usable]) / w.sum())
+            estimated_length = float(max(0.0, min(1.0, ws_estimate)))
 
-            # Transition counts
-            ee = np.sum(x_even & y_even)      # even -> even
-            eo = np.sum(x_even & ~y_even)     # even -> odd
-            oe = np.sum(~x_even & y_even)     # odd  -> even
-            oo = np.sum(~x_even & ~y_even)    # odd  -> odd
-
-            total_transitions = x.size
-
-            # In a clean image, the transitions should be roughly symmetric
-            # LSB matching creates a bias: even pixels are more likely to
-            # transition to odd (and vice versa) because ±1 flips parity.
-
-            # WS bias metric: compare cross-parity vs same-parity transitions
-            cross_parity = int(eo + oe)
-            same_parity = int(ee + oo)
-
-            # Under LSB matching with rate p:
-            #   P(cross) ≈ P(cross|clean) + p * delta
-            # The bias is measured relative to the expected natural ratio
-            expected_cross_ratio = 0.5  # in natural images, roughly balanced
-            observed_cross_ratio = cross_parity / total_transitions if total_transitions > 0 else 0.5
-
-            # Weighted estimator using pixel value differences
-            # Weight each pair by 1/(1 + |x - y|) to emphasize close pairs
-            diff_abs = np.abs(x - y).astype(np.float64)
-            weights = 1.0 / (1.0 + diff_abs)
-
-            # Weighted parity transition analysis
-            cross_mask = x_even != y_even
-            weighted_cross = float(np.sum(weights[cross_mask]))
-            weighted_total = float(np.sum(weights))
-
-            weighted_cross_ratio = weighted_cross / weighted_total if weighted_total > 0 else 0.5
-            ws_bias = abs(weighted_cross_ratio - 0.5)
-
-            # Directional bias: in LSB matching, there's a slight asymmetry
-            # between +1 and -1 adjustments near boundaries (0 and 255)
-            near_boundary = (x <= 1) | (x >= 254)
-            n_boundary = int(np.sum(near_boundary))
-
-            # Second-order statistic: autocorrelation of LSBs
-            lsb = flat & 1
-            lsb_f = lsb.astype(np.float64) - 0.5
-            if lsb_f.size > 1:
-                autocorr = float(np.sum(lsb_f[:-1] * lsb_f[1:]) / (lsb_f.size - 1))
-            else:
-                autocorr = 0.0
-
-            # Verdict based on bias and autocorrelation
-            if ws_bias > self.WS_BIAS_THRESHOLD and abs(autocorr) < 0.001:
-                verdict = "likely_lsb_matching"
+            if estimated_length > self.WS_STEGO_THRESHOLD:
+                verdict = "likely_stego"
                 stego_votes += 1
-            elif ws_bias > self.WS_BIAS_THRESHOLD * 0.5:
+            elif estimated_length > self.WS_STEGO_THRESHOLD / 2:
                 verdict = "inconclusive"
             else:
                 verdict = "clean"
 
             results["channels"][ch_name] = {
-                "transition_counts": {
-                    "even_even": int(ee),
-                    "even_odd": int(eo),
-                    "odd_even": int(oe),
-                    "odd_odd": int(oo),
-                },
-                "cross_parity_ratio": round(observed_cross_ratio, 6),
-                "weighted_cross_ratio": round(weighted_cross_ratio, 6),
-                "ws_bias": round(ws_bias, 6),
-                "lsb_autocorrelation": round(autocorr, 6),
-                "boundary_pixels": n_boundary,
-                "total_transitions": int(total_transitions),
+                "ws_estimate_raw": round(ws_estimate, 6),
+                "estimated_message_length": round(estimated_length, 6),
+                "pixels_used": int(w.size),
                 "verdict": verdict,
             }
 
         # Overall
         if stego_votes > 0:
-            results["overall_verdict"] = "likely_lsb_matching"
+            results["overall_verdict"] = "likely_stego"
         else:
             results["overall_verdict"] = "clean"
 
@@ -887,27 +820,36 @@ class PixelAnalyzer:
         colors = self.unique_color_analysis()
         entropy = self.entropy_per_channel()
 
-        # Aggregate verdict via majority vote across sub-tests
+        # Overall verdict from the LSB-replacement detectors. Histogram, colour
+        # count and entropy describe the image but say little about stego on
+        # their own, so they are reported without voting.
         verdicts = [
-            hist.get("verdict", "normal"),
             chi2.get("overall_verdict", "clean"),
             rs.get("overall_verdict", "clean"),
             spa.get("overall_verdict", "clean"),
             sliding.get("overall_verdict", "clean"),
             ws.get("overall_verdict", "clean"),
-            colors.get("verdict", "normal"),
-            entropy.get("verdict", "normal"),
         ]
-        stego_signals = sum(
-            1 for v in verdicts
-            if v in ("suspicious", "likely_stego", "likely_lsb_matching",
-                     "partial_embedding")
-        )
+        stego_signals = sum(1 for v in verdicts if v in ("likely_stego", "partial_embedding"))
 
-        if stego_signals >= 4:
+        # The estimators model natural photographs. Tiny images and images
+        # with a handful of colours (logos, palette GIFs) give meaningless numbers.
+        n_pixels = self._width * self._height
+        n_colors = int(colors.get("unique_colors", 0) or 0)
+        applicability_note = None
+        if n_pixels < 10000:
+            applicability_note = f"image too small ({n_pixels} pixels) for statistical steganalysis"
+        elif n_colors < 256:
+            applicability_note = f"only {n_colors} distinct colours — statistics assume natural images"
+
+        # Chi-square and the sliding test also fire on smooth synthetic images,
+        # so "likely" needs at least one payload estimator (RS/SPA/WS) to agree.
+        estimator_votes = sum(1 for t in (rs, spa, ws) if t.get("overall_verdict") == "likely_stego")
+
+        if applicability_note:
+            overall = "not_applicable"
+        elif stego_signals >= 2 and estimator_votes >= 1:
             overall = "likely_stego"
-        elif stego_signals >= 2:
-            overall = "inconclusive"
         elif stego_signals == 1:
             overall = "inconclusive"
         else:
@@ -931,6 +873,7 @@ class PixelAnalyzer:
             "unique_colors": colors,
             "entropy": entropy,
             "overall_verdict": overall,
+            "applicability_note": applicability_note,
             "stego_signals": stego_signals,
             "total_tests": len(verdicts),
         }
@@ -1009,11 +952,13 @@ class PixelAnalyzer:
         ndarray of int16
             Flipped pixel values, clamped to [0, 255].
         """
+        # Not clamped: Fridrich's definition maps 0 -> -1 and 255 -> 256, and
+        # clamping biases the smoothness counts near saturation.
         result = values.copy()
         even_mask = (values % 2 == 0)
         result[even_mask] = values[even_mask] - 1
         result[~even_mask] = values[~even_mask] + 1
-        return np.clip(result, 0, 255)
+        return result
 
     def _apply_flip_vectorized(
         self, groups: np.ndarray, mask: np.ndarray

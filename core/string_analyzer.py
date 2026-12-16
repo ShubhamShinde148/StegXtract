@@ -8,22 +8,15 @@ import string
 import base64
 from typing import Dict, Any, List
 
+from utils.flags import find_flags
+
+
 class StringAnalyzer:
     """Extracts strings and searches for patterns of interest."""
 
     KEYWORDS = [
         "password", "secret", "hidden", "key", "flag", "admin", "root", "token",
         "credential", "private", "ssh", "BEGIN", "END", "API_KEY", "steg"
-    ]
-
-    FLAG_REGEXES = [
-        re.compile(r'[A-Za-z0-9_]{2,20}\{[A-Za-z0-9_@#$%\^&*()\-+=\[\]|\\:;\'",.?/~`]{1,200}\}', re.ASCII),
-        re.compile(r'flag\{.*?\}', re.IGNORECASE),
-        re.compile(r'ctf\{.*?\}', re.IGNORECASE),
-        re.compile(r'picoctf\{.*?\}', re.IGNORECASE),
-        re.compile(r'htb\{.*?\}', re.IGNORECASE),
-        re.compile(r'thm\{.*?\}', re.IGNORECASE),
-        re.compile(r'flag_\d+'),
     ]
 
     def __init__(self, filepath: str):
@@ -82,13 +75,13 @@ class StringAnalyzer:
         return strings
 
     def find_flag_patterns(self, text_list: List[str]) -> List[str]:
-        """Check all extracted strings for CTF flags."""
-        flags = []
+        """Check all extracted strings for CTF flags (shared detector)."""
+        flags: List[str] = []
         for s in text_list:
-            for regex in self.FLAG_REGEXES:
-                for match in regex.finditer(s):
-                    flags.append(match.group())
-        return list(set(flags))
+            for f in find_flags(s):
+                if f not in flags:
+                    flags.append(f)
+        return flags
 
     def find_urls(self, text_list: List[str]) -> List[str]:
         """Search for URLs."""
@@ -178,9 +171,10 @@ class StringAnalyzer:
         """Perform full string analysis."""
         ascii_strs = self.extract_ascii_strings()
         unicode_strs = self.extract_unicode_strings()
-        
-        all_strs = list(set(ascii_strs + unicode_strs))
-        
+
+        # Keep file order (set() would shuffle it) while removing duplicates.
+        all_strs = list(dict.fromkeys(ascii_strs + unicode_strs))
+
         flags = self.find_flag_patterns(all_strs)
         urls = self.find_urls(all_strs)
         emails = self.find_emails(all_strs)
@@ -188,9 +182,20 @@ class StringAnalyzer:
         hex_decoded = self.find_hex_strings(all_strs)
         keywords = self.find_interesting_keywords(all_strs)
 
+        # Flags hidden one layer down (base64/hex encoded strings)
+        for item in b64 + hex_decoded:
+            for f in find_flags(item.get("decoded", "")):
+                if f not in flags:
+                    flags.append(f)
+
+        # Longer strings are the useful input for the encoding detector; the
+        # 4-5 character runs in compressed data are almost always noise.
+        sample = [s for s in all_strs if len(s.strip()) >= 8][:300]
+
         return {
             "ascii_strings_count": len(ascii_strs),
             "unicode_strings_count": len(unicode_strs),
+            "strings_sample": sample,
             "flags_found": flags,
             "urls_found": urls,
             "emails_found": emails,

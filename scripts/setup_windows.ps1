@@ -1,5 +1,5 @@
 # ============================================================
-# StegXtract v2.1 — Windows Auto-Setup (PowerShell)
+# StegXtract v2.2 — Windows Auto-Setup (PowerShell)
 # ============================================================
 # Usage: Run as Administrator
 #   Set-ExecutionPolicy Bypass -Scope Process
@@ -9,7 +9,7 @@ $ErrorActionPreference = "Continue"
 
 Write-Host ""
 Write-Host "  ╔══════════════════════════════════════════════════╗" -ForegroundColor Cyan
-Write-Host "  ║  StegXtract v2.1 — Auto Setup (Windows)          ║" -ForegroundColor Cyan
+Write-Host "  ║  StegXtract v2.2 — Auto Setup (Windows)          ║" -ForegroundColor Cyan
 Write-Host "  ╚══════════════════════════════════════════════════╝" -ForegroundColor Cyan
 Write-Host ""
 

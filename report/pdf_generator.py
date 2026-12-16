@@ -1,6 +1,6 @@
 """
-StegXtract v2.0 — Professional PDF Report Generator
-=====================================================
+StegXtract — Professional PDF Report Generator
+===============================================
 
 Generates a premium PDF forensic report with:
 - Cover page with branding
@@ -22,14 +22,20 @@ try:
 except ImportError:
     FPDF = None  # Handled at generate() time
 
+from utils.version import __version__
+
 logger = logging.getLogger("stegxtract.pdf_report")
+
+# Without fpdf2 the module must still import (the CLI and web UI import it
+# unconditionally); generate() raises a clear error instead.
+_FPDFBase = FPDF if FPDF is not None else object
 
 
 # ====================================================================== #
 #  Custom FPDF class with header/footer                                  #
 # ====================================================================== #
 
-class StegXtractPDF(FPDF):
+class StegXtractPDF(_FPDFBase):
     """Custom FPDF subclass with StegXtract branding."""
 
     def header(self):
@@ -38,7 +44,7 @@ class StegXtractPDF(FPDF):
         self.set_text_color(255, 255, 255)
         self.set_font("Helvetica", "B", 9)
         self.set_y(3)
-        self.cell(0, 8, "STEGXTRACT v2.0  |  FORENSIC ANALYSIS REPORT", 0, 0, "L")
+        self.cell(0, 8, f"STEGXTRACT v{__version__}  |  FORENSIC ANALYSIS REPORT", 0, 0, "L")
         self.cell(0, 8, datetime.date.today().isoformat(), 0, 1, "R")
         self.ln(6)
 
@@ -52,7 +58,34 @@ class StegXtractPDF(FPDF):
             0, 0, "C",
         )
 
+    # ----- fpdf2 compatibility ---------------------------------------------
+
+    def cell(self, w=None, h=None, text="", border=0, ln=None, align=None, fill=False, **kwargs):
+        """Accept the legacy ``ln`` argument and map it to ``new_x``/``new_y``.
+
+        fpdf2 deprecated ``ln`` in 2.5.2 and will remove it; the report code
+        uses the classic positional form throughout.
+        """
+        if ln is not None and "new_x" not in kwargs and "new_y" not in kwargs:
+            if ln == 1:
+                kwargs.update(new_x="LMARGIN", new_y="NEXT")
+            elif ln == 2:
+                kwargs.update(new_x="LEFT", new_y="NEXT")
+            else:
+                kwargs.update(new_x="RIGHT", new_y="TOP")
+        if align is not None:
+            kwargs["align"] = align
+        return super().cell(w, h, text, border, fill=fill, **kwargs)
+
     # ----- helpers --------------------------------------------------------
+
+    def mc(self, h: float, text: str) -> None:
+        """multi_cell that returns the cursor to the left margin on the next line.
+
+        fpdf2's default leaves the cursor at the right edge, so the next
+        full-width cell has no room ("Not enough horizontal space").
+        """
+        self.multi_cell(0, h, text, new_x="LMARGIN", new_y="NEXT")
 
     def section_title(self, num: int, title: str) -> None:
         """Print a numbered section heading."""
@@ -108,7 +141,7 @@ class StegXtractPDF(FPDF):
             self.cell(25, 6, f"  [{severity.upper()}]")
             self.set_text_color(30, 30, 30)
             self.set_font("Helvetica", "", 9)
-            self.multi_cell(0, 6, _safe_str(text)[:120])
+            self.mc(6, _safe_str(text)[:120])
         except Exception:
             self.set_text_color(30, 30, 30)
             self.ln(6)
@@ -125,10 +158,12 @@ def _safe_str(val: Any) -> str:
     s = str(val)
     # Strip control characters (except newline/tab for multi_cell)
     s = "".join(c if (c in "\n\t" or (ord(c) >= 32 and ord(c) != 127)) else "?" for c in s)
-    # fpdf uses latin-1 internally; replace non-latin chars
+    # Replace common symbols with ASCII before the latin-1 conversion
+    for src, dst in (("\u2014", "-"), ("\u2013", "-"), ("\u2022", "-"), ("\u2192", "->"),
+                     ("\u2248", "~"), ("\u03b2", "beta"), ("\u2713", "OK"), ("\u2026", "...")):
+        s = s.replace(src, dst)
+    # fpdf core fonts use latin-1; anything else becomes '?'
     s = s.encode("latin-1", errors="replace").decode("latin-1")
-    # Replace em-dash, bullet, etc with ASCII
-    s = s.replace("\u2014", "-").replace("\u2022", "-").replace("\u2013", "-")
     return s if s else "N/A"
 
 
@@ -201,7 +236,7 @@ class PDFReportGenerator:
         pdf.set_font("Helvetica", "B", 28)
         pdf.set_text_color(15, 23, 42)
         pdf.ln(25)
-        pdf.cell(0, 15, "StegXtract v2.0", ln=1, align="C")
+        pdf.cell(0, 15, f"StegXtract v{__version__}", ln=1, align="C")
         pdf.set_font("Helvetica", "", 14)
         pdf.set_text_color(100, 116, 139)
         pdf.cell(0, 10, "Steganography Forensic Analysis Report", ln=1, align="C")
@@ -234,6 +269,19 @@ class PDFReportGenerator:
         pdf.kv_row("Forensic Verdict", verdict)
         pdf.kv_row("Findings", f"C:{len(findings['critical'])} H:{len(findings['high'])} M:{len(findings['medium'])} L:{len(findings['low'])}")
         pdf.ln(5)
+
+        # Flags (de-duplicated by the scanner)
+        flags_summary = self.results.get("flags_summary") or []
+        if flags_summary:
+            pdf.set_font("Helvetica", "B", 11)
+            pdf.set_text_color(220, 38, 38)
+            pdf.cell(0, 8, f"Flags Found ({len(flags_summary)}):", ln=1)
+            pdf.set_font("Courier", "B", 10)
+            for item in flags_summary[:20]:
+                srcs = ", ".join(item.get("sources", [])[:3])
+                pdf.mc(6, _safe_str(f"  {item.get('flag')}   [{srcs}]")[:180])
+            pdf.set_text_color(30, 30, 30)
+            pdf.ln(2)
 
         # Key findings
         if total > 0:
@@ -323,7 +371,7 @@ class PDFReportGenerator:
             for e in lsb["successful_extractions"][:5]:
                 try:
                     text = f"[{e.get('channel_key', '?')}] {_safe_str(e.get('text_preview', ''))[:120]}"
-                    pdf.multi_cell(0, 5, text)
+                    pdf.mc(5, text)
                 except Exception:
                     pass
         pdf.ln(3)
@@ -448,21 +496,26 @@ class PDFReportGenerator:
 
         # ── 10. External Tools ───────────────────────────────────────
         pdf.section_title(10, "External Tools")
-        if isinstance(ext_tools, dict) and ext_tools:
-            for tool_name, tool_res in ext_tools.items():
+        tool_results = ext_tools.get("tool_results", {}) if isinstance(ext_tools, dict) else {}
+        if tool_results:
+            labels = {"success": "[FOUND]", "ran": "[RAN]", "skipped": "[SKIP]", "error": "[ERR]"}
+            for tool_name, tool_res in tool_results.items():
                 if not isinstance(tool_res, dict):
                     continue
                 status = tool_res.get("status", "unknown")
                 pdf.set_font("Helvetica", "B", 10)
                 pdf.set_text_color(15, 23, 42)
-                emoji = "[OK]" if status == "success" else ("[SKIP]" if status == "skipped" else "[ERR]")
-                pdf.cell(0, 7, f"{emoji} {tool_name} - {status.upper()}", ln=1)
+                pdf.cell(0, 7, f"{labels.get(status, '[?]')} {tool_name} - {status.upper()}", ln=1)
                 pdf.set_font("Helvetica", "", 8)
                 pdf.set_text_color(30, 30, 30)
-                if status == "success":
-                    tool_findings = tool_res.get("findings", [])
-                    for tf in tool_findings[:3]:
+                lines = tool_res.get("hits") if status == "success" else (
+                    [tool_res.get("reason", "")] if status == "skipped" else tool_res.get("findings", [])[:1])
+                for tf in (lines or [])[:3]:
+                    if tf:
                         pdf.cell(0, 5, f"  - {_safe_str(tf)[:100]}", ln=1)
+        elif isinstance(ext_tools, dict) and ext_tools.get("error"):
+            pdf.set_font("Helvetica", "", 9)
+            pdf.cell(0, 7, _safe_str(f"External tools failed: {ext_tools['error']}")[:120], ln=1)
         else:
             pdf.set_font("Helvetica", "", 9)
             pdf.cell(0, 7, "External tools were skipped or not available.", ln=1)
@@ -476,8 +529,22 @@ class PDFReportGenerator:
     # ------------------------------------------------------------------ #
 
     def _collect_findings(self, fa, sa, lsb, fs, ea, pix, meta, enc, ext) -> Dict[str, List[str]]:
-        """Categorize all findings by severity."""
+        """Categorize all findings by severity.
+
+        Uses the scanner's own finding list when present so the PDF, the
+        Markdown report and the terminal all agree.
+        """
         result = {"critical": [], "high": [], "medium": [], "low": []}
+        scanner_findings = self.results.get("findings")
+        if isinstance(scanner_findings, list):
+            for f in scanner_findings:
+                sev = f.get("severity", "info")
+                if sev in result:
+                    text = f.get("title", "")
+                    if f.get("detail"):
+                        text += f": {f['detail'].splitlines()[0]}"
+                    result[sev].append(text)
+            return result
 
         if isinstance(fa, dict):
             if _g(fa, "extension_mismatch", "mismatch"):

@@ -1,5 +1,5 @@
 <p align="center">
-  <h1 align="center">🔍 StegXtract v2.1</h1>
+  <h1 align="center">🔍 StegXtract v2.2</h1>
   <p align="center">
     <b>Ultimate Steganography CTF Forensics Toolkit</b><br>
     <i>A-to-Z comprehensive image, audio & video steganographic analysis &bull; Windows + Kali Linux</i>
@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Python-3.8%2B-blue?style=for-the-badge&logo=python" alt="Python 3.8+">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-green?style=for-the-badge" alt="Platform">
   <img src="https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge" alt="License">
-  <img src="https://img.shields.io/badge/Version-2.1-red?style=for-the-badge" alt="Version">
+  <img src="https://img.shields.io/badge/Version-2.2-red?style=for-the-badge" alt="Version">
 </p>
 
 ---
@@ -21,7 +21,16 @@
 
 Drop in an image, audio, or video file. Get a full forensic report. That's it.
 
-> **14,600+ lines of Python** | **80+ analysis techniques** | **Image + Audio + Video** | **17-section reports** | **Web UI** | **Nuclear Mode**
+> **80+ analysis techniques** | **Image + Audio + Video** | **MD / PDF / JSON reports** | **Web UI** | **Nuclear Mode**
+
+### What's new in 2.2
+- **Far fewer false positives.** File signatures are structurally validated, flag detection rejects random noise, and the RS / SPA / WS / F5 estimators were re-implemented. Clean photos now scan clean instead of reporting dozens of "flags".
+- **Each flag reported once**, with every place it was found (strings, LSB plane, carved archive, XOR key...).
+- **Finds more:** files hidden in LSB streams are saved and unpacked, carved ZIP/GZIP/BZIP2 archives are extracted and searched (weak ZIP passwords are tried), tampered PNG dimensions are fixed automatically, XOR on appended data works, and external-tool results reach the report.
+- **`config/settings.yaml` is actually applied** (plus `--config FILE`), custom flag formats with `--flag-format`, and `-f json` reports.
+- **Safer Web UI:** binds to `127.0.0.1` by default, sanitised uploads, validated options, no path-based downloads, no HTML injection from scanned files.
+
+See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
 ---
 
@@ -69,7 +78,7 @@ Drop in an image, audio, or video file. Get a full forensic report. That's it.
 | RS Analysis | Full Fridrich et al. implementation with vectorized numpy |
 | Sample Pairs Analysis (SPA) | Dumitrescu-Wu-Wang method for message length estimation |
 | Sliding-Window Chi-Square | Detects WHERE embedding stops in pixel stream |
-| Weighted Stego (WS) | Detects LSB matching (not just replacement) |
+| Weighted Stego (WS) | Fridrich-Goljan / Ker estimator of the LSB-replacement payload |
 | Histogram Analysis | Z-score spike detection, flat channel detection |
 | Per-Channel Entropy | Shannon entropy per color channel |
 | Unique Color Ratio | RGB uniqueness analysis |
@@ -156,7 +165,7 @@ Drop in an image, audio, or video file. Get a full forensic report. That's it.
 | Feature | Description |
 |---------|-------------|
 | JSteg Detection | Chi-square test on AC coefficient LSB pairs |
-| F5 Detection | Histogram shrinkage analysis (zero-coefficient anomaly) |
+| F5 Detection | Calibrated histogram-shrinkage estimate (JPEG quality ≤ ~85, where calibration is reliable) |
 | OutGuess Detection | Histogram discontinuity in unused coefficients |
 | Quantization Table Fingerprinting | Known stego-tool signature matching |
 | DCT Histogram Visualization | Auto-generated AC coefficient histogram |
@@ -254,9 +263,21 @@ python stegxtract.py challenge.mp4                   # Video frame analysis (nee
 ### Web UI (Browser-Based)
 ```bash
 pip install flask
-python web_ui.py                                     # Open http://localhost:5000
+python web_ui.py                                     # Open http://localhost:5000 (this machine only)
 python web_ui.py --port 8080                         # Custom port
+python web_ui.py --host 0.0.0.0                      # Expose on your network (no login — trusted networks only)
+python web_ui.py --allow-nuclear                     # Offer nuclear mode in the browser
 ```
+The Web UI never runs external tools on uploads, and `--debug` is refused unless bound to localhost.
+
+### Custom Flag Formats, Config and JSON
+```bash
+python stegxtract.py challenge.png --flag-format MYCTF   # also detect MYCTF{...} (repeatable)
+python stegxtract.py challenge.png -f json               # machine-readable report_<name>.json
+python stegxtract.py challenge.png -f all                # Markdown + PDF + JSON
+python stegxtract.py challenge.png --config my.yaml      # override config/settings.yaml
+```
+`config/settings.yaml` controls default mode/format, the file-size limit, tool timeouts, custom tool paths, password lists, archive extraction and nuclear options. Command-line flags always win.
 
 ### ☢️ Nuclear Mode (Maximum Brute-Force)
 ```bash
@@ -292,10 +313,11 @@ python stegxtract.py --tools
 
 ### All Options
 ```
-usage: stegxtract.py [-h] [-o OUTPUT] [-d DIR] [-f {both,md,pdf}]
-                     [-m {quick,normal,deep,nuclear}]
-                     [-w WORDLIST] [--tools] [--no-visual] [--no-external]
-                     [--deep] [--quick] [--nuclear] [--version]
+usage: stegxtract.py [-h] [-o OUTPUT] [-d DIR] [-f {both,md,pdf,json,all}]
+                     [-m {quick,normal,deep,nuclear}] [-w WORDLIST]
+                     [--flag-format PREFIX] [--config FILE] [--tools]
+                     [--no-visual] [--no-external] [--deep] [--quick]
+                     [--nuclear] [--version]
                      [image]
 
 StegXtract 🔍 — Ultimate Steganography CTF Forensics Toolkit
@@ -316,7 +338,8 @@ StegXtract/
 ├── stegxtract.py              # CLI entry point (--dir, --nuclear)
 ├── web_ui.py                  # Flask Web UI
 ├── core/
-│   ├── scanner.py             # Master orchestrator (15 scan steps)
+│   ├── scanner.py             # Master orchestrator (runs only the steps that apply)
+│   ├── signatures.py          # Validated file signatures + exact carve sizes
 │   ├── file_analyzer.py       # Magic bytes, entropy, polyglot, dual-header
 │   ├── metadata_analyzer.py   # EXIF, XMP, IPTC, ICC, thumbnail forensics
 │   ├── string_analyzer.py     # ASCII/Unicode string extraction
@@ -335,7 +358,8 @@ StegXtract/
 │   └── external_tools.py      # 14 tools + smart passwords + XOR brute-force
 ├── report/
 │   ├── md_generator.py        # Professional Markdown report (17 sections)
-│   └── pdf_generator.py       # Professional PDF report with embedded images
+│   ├── pdf_generator.py       # Professional PDF report with embedded images
+│   └── json_generator.py      # Machine-readable JSON report
 ├── config/
 │   └── settings.yaml          # Global configuration
 ├── scripts/
@@ -343,6 +367,10 @@ StegXtract/
 │   └── setup_windows.ps1      # One-click Windows setup
 ├── utils/
 │   ├── colors.py              # Colored terminal output
+│   ├── config.py              # Loads config/settings.yaml (+ --config)
+│   ├── flags.py               # Shared CTF flag detection (+ --flag-format)
+│   ├── version.py             # Single version number
+│   ├── wordlist.py            # Built-in password list + wordlist streaming
 │   └── platform_check.py      # Cross-platform tool detection
 ├── requirements.txt
 └── README.md
@@ -352,7 +380,7 @@ StegXtract/
 
 ## 🏆 Why StegXtract?
 
-| Feature | StegXtract v2.1 | zsteg | stegsolve | stegseek | Aperisolve |
+| Feature | StegXtract v2.2 | zsteg | stegsolve | stegseek | Aperisolve |
 |---------|-----------|-------|-----------|----------|------------|
 | Multi-format (PNG/JPEG/GIF/BMP/Audio/Video) | ✅ | PNG only | ✅ | JPEG only | Images |
 | Chi-Square + RS + SPA | ✅ | ❌ | ❌ | ❌ | ❌ |

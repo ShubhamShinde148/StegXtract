@@ -20,6 +20,8 @@ from typing import Dict, Any, List, Optional, Tuple
 
 import numpy as np
 
+from . import signatures
+
 logger = logging.getLogger("stegxtract.file_analyzer")
 
 
@@ -148,8 +150,9 @@ class FileAnalyzer:
         entropy = self._calculate_entropy(data)
         trailer = self._check_file_trailer(detected_type, data)
         hashes = self._compute_hashes(data)
-        dual = self._detect_dual_headers(data)
-        polyglot = self._detect_polyglot(data)
+        embedded_hits = signatures.scan(data)
+        dual = self._detect_dual_headers(data, embedded_hits)
+        polyglot = self._detect_polyglot(data, embedded_hits)
         anomalies = self._entropy_anomaly_zones(data)
         slack = self._slack_space_analysis(data, detected_type)
         timestamp = self._timestamp_consistency(info)
@@ -565,51 +568,52 @@ class FileAnalyzer:
     #  DUAL-HEADER DETECTION                                              #
     # ================================================================== #
 
-    def _detect_dual_headers(self, data: bytes) -> Dict[str, Any]:
-        """Scan the entire file for multiple occurrences of known image/
-        archive signatures.  A second PNG header at offset > 0 is a strong
-        indicator of concatenation-based steganography.
+    # Image/document/archive types that count as a "second header".
+    _DUAL_HEADER_TYPES = {
+        "PNG Image", "JPEG Image", "GIF Image", "BMP Image", "PDF Document",
+        "ZIP Archive", "RAR Archive", "RAR5 Archive", "7z Archive",
+    }
+
+    def _detect_dual_headers(self, data: bytes, hits: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """Find validated image/archive headers after offset 0.
+
+        A second structurally valid PNG/JPEG/ZIP/... header inside the file
+        indicates concatenation. Thumbnails inside EXIF/APP segments are
+        excluded because every camera JPEG has one.
 
         Returns:
-            dict with 'found' (bool) and 'details' (list of per-sig dicts).
+            dict with 'found' (bool) and 'details' (list of per-type dicts).
         """
-        results: List[Dict[str, Any]] = []
-        has_dual = False
+        if hits is None:
+            hits = signatures.scan(data)
+        by_type: Dict[str, List[int]] = {}
+        for h in hits:
+            if h["name"] in self._DUAL_HEADER_TYPES:
+                by_type.setdefault(h["name"], []).append(h["offset"])
 
-        for name, sig in self.DUAL_HEADER_SIGS.items():
-            offsets: List[int] = []
-            start = 0
-            while True:
-                idx = data.find(sig, start)
-                if idx == -1:
-                    break
-                offsets.append(idx)
-                start = idx + 1
-                # Safety cap: don't search forever in huge files
-                if len(offsets) > 100:
-                    break
-
-            if len(offsets) > 1:
-                has_dual = True
-                results.append({
-                    "signature": name,
-                    "count": len(offsets),
-                    "offsets": offsets[:20],  # cap output
-                })
-
-        return {"found": has_dual, "details": results}
+        details = [
+            {"signature": name, "count": len(offs), "offsets": offs[:20]}
+            for name, offs in by_type.items()
+        ]
+        return {"found": bool(details), "details": details}
 
     # ================================================================== #
     #  POLYGLOT DETECTION                                                 #
     # ================================================================== #
 
-    def _detect_polyglot(self, data: bytes) -> Dict[str, Any]:
-        """Check if the file could plausibly be parsed as more than one
-        valid format (e.g. a file that is both a valid JPEG and a ZIP).
+    def _detect_polyglot(self, data: bytes, hits: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """Check if the file is valid as more than one format.
 
-        Heuristic: count how many *distinct* format families match either
-        via header prefix or via embedded signature at offset 0+.
+        A file counts as a polyglot when, besides its own header format,
+        a second parser would accept it as-is:
+
+        - ZIP: readers locate the end-of-central-directory record from the
+          end of the file, so an image with a ZIP appended opens as a ZIP.
+        - PDF: readers accept ``%PDF-`` anywhere in the first 1024 bytes.
+        - RAR / 7z: archivers scan forward for their signature.
         """
+        if hits is None:
+            hits = signatures.scan(data)
         matched_families: List[str] = []
 
         # Header-based
@@ -636,17 +640,23 @@ class FileAnalyzer:
         except Exception:
             pass
 
-        # Also check for embedded signatures deeper in the file (ZIP at end
-        # is a classic polyglot pattern).
-        for sig, desc in sorted_sigs:
-            idx = data.find(sig, 1)  # skip offset 0
-            if idx != -1:
-                family = desc.split('(')[1].rstrip(')').strip() if '(' in desc else desc
-                if family not in matched_families:
-                    matched_families.append(family)
+        # Keep only the first header family; ICO/CUR/RIFF prefixes can overlap.
+        matched_families = matched_families[:1]
+        secondary: List[str] = []
+        tail_start = max(0, len(data) - 65557)
+        for h in hits:
+            name = h["name"]
+            if name == "ZIP Archive" and data.find(b"PK\x05\x06", max(h["offset"], tail_start)) != -1:
+                secondary.append("zip")
+            elif name == "PDF Document" and h["offset"] < 1024:
+                secondary.append("pdf")
+            elif name in ("RAR Archive", "RAR5 Archive"):
+                secondary.append("rar")
+            elif name == "7z Archive":
+                secondary.append("7z")
 
-        unique = list(dict.fromkeys(matched_families))  # dedupe, preserve order
-        is_polyglot = len(unique) >= 2
+        unique = list(dict.fromkeys(matched_families + secondary))
+        is_polyglot = bool(matched_families) and bool(secondary)
 
         return {
             "is_polyglot": is_polyglot,

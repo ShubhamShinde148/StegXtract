@@ -6,6 +6,9 @@ Scans for headers/trailers, verifies magic bytes, extracts data after EOF, and s
 import os
 from typing import Dict, Any, List
 
+from . import signatures
+
+
 class HexAnalyzer:
     """Performs raw binary hex analysis on files."""
 
@@ -94,11 +97,14 @@ class HexAnalyzer:
         except Exception as e:
             return {"error": f"Failed to read file: {str(e)}"}
 
-        idx = content.rfind(marker)
-        if idx == -1:
-            return {"status": f"EOF marker {marker.hex()} not found"}
-
-        eof_offset = idx + len(marker)
+        # Prefer a structural walk (chunks/segments/blocks) so data appended
+        # after the real end is not mistaken for part of the image.
+        eof_offset = signatures.host_extent(content)
+        if eof_offset is None:
+            idx = content.rfind(marker)
+            if idx == -1:
+                return {"status": f"EOF marker {marker.hex()} not found"}
+            eof_offset = idx + len(marker)
         appended_bytes = len(content) - eof_offset
         return {
             "status": "EOF marker found",
@@ -130,6 +136,7 @@ class HexAnalyzer:
             pass
 
         return {
+            "offset": offset,
             "length_bytes": len(appended_data),
             "preview_hex": appended_data[:128].hex(),
             "preview_text": preview_text,
@@ -137,31 +144,22 @@ class HexAnalyzer:
         }
 
     def scan_file_signatures(self) -> List[Dict[str, Any]]:
-        """Scan entire file for embedded file signatures at any offset."""
+        """Scan the file for structurally valid embedded file signatures (offset > 0)."""
         try:
             with open(self.filepath, "rb") as f:
                 content = f.read()
-        except Exception as e:
+        except Exception:
             return []
-
-        embedded = []
-        for name, (sig, ext) in self.SIGNATURES.items():
-            start = 0
-            while True:
-                idx = content.find(sig, start)
-                if idx == -1:
-                    break
-                
-                # Check if it is not the main file starting signature
-                if idx > 0:
-                    embedded.append({
-                        "name": name,
-                        "signature_hex": sig.hex(),
-                        "offset": idx,
-                        "extension": ext
-                    })
-                start = idx + 1
-        return embedded
+        return [
+            {
+                "name": h["name"],
+                "signature_hex": h["signature_hex"],
+                "offset": h["offset"],
+                "extension": h["extension"],
+                "size": h["size"],
+            }
+            for h in signatures.scan(content)
+        ]
 
     def detect_null_regions(self) -> List[Dict[str, Any]]:
         """Find large blocks of consecutive null bytes (size >= 64)."""

@@ -1,6 +1,6 @@
 """
-StegXtract v2.0 — Professional Markdown Report Generator
-=========================================================
+StegXtract — Professional Markdown Report Generator
+====================================================
 
 Compiles all scan results into a comprehensive forensic report with:
 - Executive summary + threat verdict
@@ -21,6 +21,9 @@ Compiles all scan results into a comprehensive forensic report with:
 import os
 import datetime
 from typing import Any, Dict, List
+
+from utils.config import cfg
+from utils.version import __version__
 
 
 class MarkdownReportGenerator:
@@ -91,10 +94,23 @@ class MarkdownReportGenerator:
             verdict = "🟢 CLEAN — No steganographic indicators found"
 
         # ── Header ────────────────────────────────────────────────────
-        md.append("# 🔍 StegXtract v2.0 — Forensic Analysis Report")
+        md.append(f"# 🔍 StegXtract v{__version__} — Forensic Analysis Report")
         md.append(f"\n> **Generated**: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ")
         md.append(f"> **Target**: `{self.filename}`  ")
+        scan_info = self.results.get("scan_info", {})
+        if scan_info:
+            md.append(f"> **Mode**: {str(scan_info.get('mode', '')).upper()} · "
+                      f"**Duration**: {scan_info.get('duration_seconds', '?')}s  ")
         md.append(f"> **Verdict**: **{verdict}**")
+
+        flags_summary = self.results.get("flags_summary") or []
+        if flags_summary:
+            md.append("\n## 🚩 Flags Found\n")
+            md.append("| Flag | Found in |")
+            md.append("| --- | --- |")
+            for item in flags_summary:
+                flag = str(item.get("flag", "")).replace("|", "\\|")
+                md.append(f"| `{flag}` | {', '.join(item.get('sources', []))} |")
 
         # ── Table of Contents ─────────────────────────────────────────
         md.append("\n---\n## 📑 Table of Contents\n")
@@ -447,25 +463,33 @@ class MarkdownReportGenerator:
 
         # ── 12. External Tools ────────────────────────────────────────
         md.append("\n---\n## 🔧 External Tools\n")
-        if isinstance(ext, dict) and ext and not isinstance(ext, str):
-            for tool_name, tool_res in ext.items():
+        tool_results = ext.get("tool_results", {}) if isinstance(ext, dict) else {}
+        if tool_results:
+            md.append("| Tool | Status | Result |")
+            md.append("| --- | --- | --- |")
+            emojis = {"success": "✅", "ran": "▶️", "skipped": "⏭️", "error": "❌"}
+            for tool_name, tool_res in tool_results.items():
                 if not isinstance(tool_res, dict):
                     continue
                 status = tool_res.get("status", "unknown")
-                emoji = "✅" if status == "success" else ("⏭️" if status == "skipped" else "❌")
-                md.append(f"### {emoji} {tool_name} — {status.upper()}\n")
                 if status == "success":
-                    findings_t = tool_res.get("findings", [])
-                    if findings_t:
-                        for ft in findings_t[:5]:
-                            md.append(f"- {ft}")
-                    output = tool_res.get("output", tool_res.get("raw_output", ""))
-                    if output:
-                        md.append(f"\n```\n{str(output)[:500]}\n```")
-                elif tool_res.get("error"):
-                    md.append(f"*Error: {tool_res['error']}*")
+                    note = "; ".join(str(h) for h in tool_res.get("hits", [])[:3])
+                elif status == "skipped":
+                    note = tool_res.get("reason", "")
+                elif status == "error":
+                    note = tool_res.get("error") or "; ".join(tool_res.get("errors", [])[:1])
+                else:
+                    note = (tool_res.get("findings") or [""])[0]
+                note = str(note).replace("|", "\\|").replace("\n", " ")[:160]
+                md.append(f"| {tool_name} | {emojis.get(status, '❔')} {status} | {note} |")
+            for tool_name, tool_res in tool_results.items():
+                output = tool_res.get("raw_output", "") if isinstance(tool_res, dict) else ""
+                if tool_res.get("status") == "success" and output:
+                    md.append(f"\n**{tool_name} output**\n\n```\n{str(output)[:800]}\n```")
+        elif isinstance(ext, dict) and ext.get("error"):
+            md.append(f"External tools failed: {ext['error']}")
         else:
-            md.append("External tools were skipped or not available.")
+            md.append("External tools were skipped (`--no-external`) or not available.")
 
         # ── 13. Audio Analysis ────────────────────────────────────────
         audio = self.results.get("audio_analysis", {})
@@ -645,17 +669,18 @@ class MarkdownReportGenerator:
                     md.append("Sample: " + ", ".join(f"`{s}`" for s in samples[:10]))
 
         # ── 17. Recommendations ───────────────────────────────────────
-        md.append("\n---\n## 💡 Recommendations\n")
-        recs = self._generate_recommendations()
-        if recs:
-            for i, rec in enumerate(recs, 1):
-                md.append(f"{i}. {rec}")
-        else:
-            md.append("No specific recommendations. Image appears clean.")
+        if cfg("report.include_recommendations", True):
+            md.append("\n---\n## 💡 Recommendations\n")
+            recs = self._generate_recommendations()
+            if recs:
+                for i, rec in enumerate(recs, 1):
+                    md.append(f"{i}. {rec}")
+            else:
+                md.append("No specific recommendations. Image appears clean.")
 
         # ── Footer ────────────────────────────────────────────────────
         md.append("\n---\n")
-        md.append(f"*Report generated by StegXtract v2.1 — Ultimate Steganography CTF Forensics Toolkit*  ")
+        md.append(f"*Report generated by StegXtract v{__version__} — Ultimate Steganography CTF Forensics Toolkit*  ")
         md.append(f"*{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*")
 
         return md
@@ -665,12 +690,26 @@ class MarkdownReportGenerator:
     # ------------------------------------------------------------------ #
 
     def _collect_findings(self, fa, sa, lsb, fs, ea, pix, meta, enc, ext):
-        """Walk through all results and categorize findings by severity."""
+        """Categorize findings by severity.
+
+        Uses the scanner's finding list when present (same counts as the
+        terminal); falls back to walking the raw results for older data.
+        """
         c: List[str] = []  # critical
         h: List[str] = []  # high
         m: List[str] = []  # medium
         l: List[str] = []  # low
         i: List[str] = []  # info
+
+        scanner_findings = self.results.get("findings")
+        if isinstance(scanner_findings, list):
+            buckets = {"critical": c, "high": h, "medium": m, "low": l, "info": i}
+            for f in scanner_findings:
+                text = f"**{f.get('title', '')}**"
+                if f.get("detail"):
+                    text += " — " + f["detail"].replace("\n", " · ")
+                buckets.get(f.get("severity", "info"), i).append(text)
+            return c, h, m, l, i
 
         # File analysis
         if isinstance(fa, dict):
@@ -763,31 +802,34 @@ class MarkdownReportGenerator:
 
         # Pixel analysis
         pix = self.results.get("pixel_analysis", {})
-        if isinstance(pix, dict):
-            if pix.get("chi_square", {}).get("stego_detected"):
-                recs.append("Chi-square indicates LSB embedding — try `zsteg -b 1 -o r` or `stegsolve`")
-            if pix.get("rs_analysis", {}).get("stego_detected"):
-                recs.append("RS analysis confirms stego — try all channel/bit-plane combinations")
-            if pix.get("sample_pairs", {}).get("stego_detected"):
-                recs.append("SPA confirms embedding — payload likely in LSB of Red channel")
+        if isinstance(pix, dict) and pix.get("overall_verdict") == "likely_stego":
+            recs.append("Statistics indicate LSB replacement — check the bit-plane images and try "
+                        "`zsteg -a` or StegSolve; the payload may be encrypted (try steghide/openstego passwords)")
+        sliding = pix.get("sliding_chi_square", {}) if isinstance(pix, dict) else {}
+        if isinstance(sliding, dict) and sliding.get("embedding_cutoff_detected"):
+            recs.append(f"Payload appears to stop near pixel {sliding.get('estimated_cutoff_pixel')} — "
+                        "it was written sequentially from the top-left")
 
         # Appended data
         hex_res = self.results.get("hex_analysis", {})
         if isinstance(hex_res, dict):
-            trailer = hex_res.get("trailer_data", {})
-            if isinstance(trailer, dict) and trailer.get("has_appended_data"):
-                recs.append("Appended data after image end marker — extract with `binwalk -e` or `foremost`")
-                if trailer.get("detected_format"):
-                    fmt = trailer["detected_format"]
-                    recs.append(f"Appended data format: {fmt} — try extracting with appropriate tool")
+            appended = hex_res.get("appended_data", {})
+            if isinstance(appended, dict) and appended.get("length_bytes"):
+                recs.append(f"{appended['length_bytes']} bytes follow the image end marker — see the carved "
+                            "files in the output folder, or run `binwalk -e` / `foremost`; try `--nuclear` for XOR keys")
+
+        # PNG tampering
+        fs = self.results.get("format_specific", {})
+        if isinstance(fs, dict) and fs.get("dimension_brute_force", {}).get("fixed_file"):
+            recs.append(f"Open the dimension-fixed copy: `{fs['dimension_brute_force']['fixed_file']}`")
 
         # Metadata
         meta = self.results.get("metadata_analysis", {})
         if isinstance(meta, dict):
-            if meta.get("gps_info", {}).get("latitude"):
-                recs.append("GPS coordinates found — check Google Maps link for location-based clues")
-            if meta.get("hidden_text"):
-                recs.append("Hidden text in metadata — check EXIF comments and PNG text chunks")
+            if isinstance(meta.get("gps"), dict) and meta["gps"].get("latitude"):
+                recs.append("GPS coordinates found — check the location for clues")
+            if meta.get("comments"):
+                recs.append("Metadata comments present — they may hold a password for steghide/outguess")
 
         # External tools
         ext = self.results.get("external_tools", {})

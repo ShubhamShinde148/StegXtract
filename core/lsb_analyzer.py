@@ -40,6 +40,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 from PIL import Image
 
+from utils.flags import find_flags, leading_text, printable_ratio
+from . import signatures
+
 logger = logging.getLogger("StegXtract.lsb")
 
 # ---------------------------------------------------------------------------
@@ -49,20 +52,6 @@ logger = logging.getLogger("StegXtract.lsb")
 CHANNEL_MAP: Dict[str, int] = {"R": 0, "G": 1, "B": 2, "A": 3}
 CHANNEL_ORDERINGS: List[str] = ["RGB", "RBG", "GRB", "GBR", "BRG", "BGR"]
 PIXEL_ORDERS: List[str] = ["row", "column", "zigzag", "spiral", "hilbert"]
-
-# Common CTF flag prefixes — extend as needed
-FLAG_PATTERNS: List[re.Pattern[str]] = [
-    re.compile(r"[A-Za-z0-9_]+\{[^\}]{1,200}\}", re.ASCII),
-    re.compile(r"flag\{", re.IGNORECASE),
-    re.compile(r"ctf\{", re.IGNORECASE),
-    re.compile(r"picoCTF\{", re.IGNORECASE),
-    re.compile(r"HTB\{", re.IGNORECASE),
-    re.compile(r"THM\{", re.IGNORECASE),
-    re.compile(r"DUCTF\{", re.IGNORECASE),
-    re.compile(r"corctf\{", re.IGNORECASE),
-    re.compile(r"lactf\{", re.IGNORECASE),
-    re.compile(r"uiuctf\{", re.IGNORECASE),
-]
 
 PRINTABLE_SET = frozenset(string.printable)
 
@@ -388,14 +377,8 @@ class LSBAnalyzer:
         null_pos = raw.find(b'\x00')
         if 4 <= null_pos <= len(raw) - 1:
             candidate = raw[:null_pos]
-            # Check that the candidate has some printable content
-            try:
-                text = candidate.decode('ascii', errors='ignore')
-                printable_ratio = sum(1 for c in text if c in string.printable) / max(len(text), 1)
-                if printable_ratio >= 0.7:
-                    return candidate
-            except Exception:
-                pass
+            if printable_ratio(candidate) >= 0.9:
+                return candidate
 
         # --- Run of 4+ null bytes as end marker ----------------------------
         null_run = b'\x00\x00\x00\x00'
@@ -897,48 +880,45 @@ class LSBAnalyzer:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _is_readable(text: str, threshold: float = 0.7) -> bool:
-        """Check whether *text* is mostly printable ASCII.
+    def _is_readable(data: Union[bytes, str], threshold: float = 0.9) -> bool:
+        """Check whether *data* starts with real text.
 
-        Parameters
-        ----------
-        text : str
-            The candidate text string.
-        threshold : float
-            Minimum fraction of printable characters to pass.
-
-        Returns
-        -------
-        bool
+        The check runs on the raw bytes (non-printable bytes are NOT
+        stripped first) and requires a text-like printable run at the start
+        of the stream, where embedding tools place the message.
         """
-        if not text:
+        if not data:
             return False
-        sample = text[:1024]
-        printable_count = sum(1 for ch in sample if ch in PRINTABLE_SET)
-        return (printable_count / len(sample)) >= threshold
+        raw = data.encode("latin-1", errors="replace") if isinstance(data, str) else data
+        if leading_text(raw[:4096], min_len=12):
+            return True
+        # Short messages (e.g. null-terminated "hi there") are fully printable.
+        return len(raw) >= 6 and printable_ratio(raw[:1024]) >= threshold and bool(
+            leading_text(raw[:4096], min_len=6))
 
     # ------------------------------------------------------------------
     # 11. _contains_flag
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _contains_flag(text: str) -> List[str]:
-        """Search *text* for common CTF flag patterns.
+    def _contains_flag(data: Union[bytes, str]) -> List[str]:
+        """Return flag-like strings found in *data* (shared detector)."""
+        return find_flags(data[:65536] if data else data)
 
-        Returns
-        -------
-        list of str
-            All matched flag-like strings, or an empty list.
-        """
-        if not text:
-            return []
-        found: List[str] = []
-        for pat in FLAG_PATTERNS:
-            for m in pat.finditer(text):
-                candidate = m.group(0)
-                if candidate not in found:
-                    found.append(candidate)
-        return found
+    @staticmethod
+    def _detect_file_magic(data: bytes) -> Optional[Dict[str, Any]]:
+        """Return file type info if *data* starts with a valid file signature."""
+        for name, magic, ext, ok, end_fn in signatures.SIGNATURES:
+            if not data.startswith(magic):
+                continue
+            try:
+                if not ok(data, 0):
+                    continue
+                end = end_fn(data, 0) if end_fn else None
+            except (struct.error, IndexError, ValueError):
+                continue
+            return {"type": name, "extension": ext, "end": end}
+        return None
 
     # ------------------------------------------------------------------
     # 12. _evaluate_extraction (smart payload analysis)
@@ -965,57 +945,65 @@ class LSBAnalyzer:
         if not raw:
             return None
 
-        effective_raw = raw
-        payload_source = "raw"
-
-        # --- 1. Length header detection ------------------------------------
+        # Candidate payloads: length-prefixed, marker-terminated, then raw.
+        candidates: List[Tuple[bytes, str]] = []
         header_payload = self._detect_length_header(raw)
         if header_payload is not None:
-            effective_raw = header_payload
-            payload_source = "length_header"
-            logger.debug("Length header detected: %d bytes payload", len(header_payload))
+            candidates.append((header_payload, "length_header"))
+        eod_payload = self._detect_end_of_data(raw)
+        if eod_payload is not None:
+            candidates.append((eod_payload, "eod_marker"))
+        candidates.append((raw, "raw"))
 
-        # --- 2. End-of-data marker detection -------------------------------
-        if payload_source == "raw":
-            eod_payload = self._detect_end_of_data(raw)
-            if eod_payload is not None:
-                effective_raw = eod_payload
-                payload_source = "eod_marker"
+        channel_key = self._build_channel_key(method, params)
+        base = {"method": method, "params": params, "channel_key": channel_key}
 
-        # --- 3. Early stopping on high entropy -----------------------------
-        # Only check the first 512 bytes to keep this fast
-        sample = effective_raw[:512]
-        if len(sample) >= 32:
-            entropy = self._compute_byte_entropy(sample)
-            if entropy > _NOISE_ENTROPY_THRESHOLD:
-                # Check for flags first — encrypted flags could be high entropy
-                text_full = self.bits_to_text(effective_raw)
-                flags = self._contains_flag(text_full)
-                if not flags:
-                    return None  # noise, skip
+        # --- 1. A whole file hidden in the LSB stream ----------------------
+        # Marker-truncated data is skipped here: binary files contain NULs.
+        for data, source in candidates:
+            if source == "eod_marker":
+                continue
+            magic = self._detect_file_magic(data)
+            if magic is None:
+                continue
+            payload = data[:magic["end"]] if magic["end"] else data
+            saved = None
+            try:
+                safe_key = re.sub(r"[^A-Za-z0-9_-]+", "_", channel_key)
+                saved = self.output_dir / f"lsb_{safe_key}{magic['extension']}"
+                saved.write_bytes(payload)
+            except OSError as exc:
+                logger.debug("Could not save LSB file: %s", exc)
+            flags = self._contains_flag(payload)
+            archive = None
+            if saved is not None and magic["type"] in ("ZIP Archive", "GZIP Archive", "BZIP2 Archive"):
+                try:
+                    from .embedded_analyzer import EmbeddedAnalyzer
+                    archive = EmbeddedAnalyzer(str(self.filepath), str(self.output_dir))._unpack(
+                        magic["type"], payload, str(saved))
+                    for fl in (archive or {}).get("flags_found", []):
+                        if fl not in flags:
+                            flags.append(fl)
+                except Exception as exc:  # unpacking is best-effort
+                    logger.debug("LSB archive unpack failed: %s", exc)
+            desc = f"[{magic['type']} hidden in LSB, {len(payload)} bytes]"
+            return dict(base, preview=desc, text_preview=desc, readable=False,
+                        flags=flags, raw_length=len(payload), payload_source=source,
+                        embedded_file={"type": magic["type"], "size": len(payload),
+                                       "exact_size": bool(magic["end"]),
+                                       "saved_path": str(saved) if saved else None,
+                                       "archive": archive})
 
-        # --- 4. Text analysis ----------------------------------------------
-        text = self.bits_to_text(effective_raw)
-        stripped = text.strip("\x00").strip()
-        if len(stripped) < 4:
-            return None
-
-        readable = self._is_readable(text, threshold=readability_threshold)
-        flags = self._contains_flag(text)
-
-        if readable or flags:
-            return {
-                "method": method,
-                "params": params,
-                "preview": text[:text_preview_len],
-                "readable": readable,
-                "flags": flags,
-                "raw_length": len(effective_raw),
-                "payload_source": payload_source,
-                # For scanner.py compatibility
-                "channel_key": self._build_channel_key(method, params),
-                "text_preview": text[:100],
-            }
+        # --- 2. Text / flags -----------------------------------------------
+        for data, source in candidates:
+            flags = self._contains_flag(data)
+            readable = self._is_readable(data, threshold=max(readability_threshold, 0.85))
+            if not (readable or flags):
+                continue
+            text = leading_text(data[:4096], min_len=1) or self.bits_to_text(data[:text_preview_len])
+            return dict(base, preview=text[:text_preview_len], text_preview=text[:100],
+                        readable=readable, flags=flags, raw_length=len(data),
+                        payload_source=source)
 
         return None
 
@@ -1149,7 +1137,7 @@ class LSBAnalyzer:
                 unique_hits.append(h)
 
         # Sort: flag hits first, then by readability ratio
-        unique_hits.sort(key=lambda h: (not h["flags"], not h["readable"]))
+        unique_hits.sort(key=lambda h: (not h["flags"], not h.get("embedded_file"), not h["readable"]))
         return unique_hits
 
     # ------------------------------------------------------------------
@@ -1245,6 +1233,10 @@ class LSBAnalyzer:
         n_extractions = len(report["successful_extractions"])
         n_flags = len(all_flags)
         report["payload_detected"] = n_extractions > 0
+        report["embedded_files"] = [
+            dict(e["embedded_file"], channel_key=e.get("channel_key"))
+            for e in report["successful_extractions"] if e.get("embedded_file")
+        ]
 
         if n_flags > 0:
             report["extraction_summary"] = (

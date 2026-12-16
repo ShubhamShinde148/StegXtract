@@ -1,6 +1,6 @@
 """
-StegXtract v2.0 — Audio Steganography Analyzer
-================================================
+StegXtract — Audio Steganography Analyzer
+==========================================
 
 Professional-grade audio stego analysis module for CTF forensics.
 Supports WAV, MP3, FLAC, OGG — spectrogram generation, LSB extraction,
@@ -20,6 +20,8 @@ import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+
+from utils.flags import find_flags, leading_text, printable_ratio
 
 logger = logging.getLogger("StegXtract.AudioAnalyzer")
 
@@ -45,14 +47,6 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".aiff", ".aac", ".wma", ".m4a"}
-
-FLAG_PATTERNS = [
-    re.compile(rb"flag\{[^\}]+\}", re.IGNORECASE),
-    re.compile(rb"ctf\{[^\}]+\}", re.IGNORECASE),
-    re.compile(rb"key\{[^\}]+\}", re.IGNORECASE),
-    re.compile(rb"secret\{[^\}]+\}", re.IGNORECASE),
-    re.compile(rb"FLAG-[\w-]+", re.IGNORECASE),
-]
 
 MORSE_CODE = {
     ".-": "A", "-...": "B", "-.-.": "C", "-..": "D", ".": "E",
@@ -414,14 +408,8 @@ class AudioAnalyzer:
         return found
 
     def _search_flags(self) -> List[str]:
-        """Search for CTF flag patterns in raw bytes."""
-        flags = []
-        for pattern in FLAG_PATTERNS:
-            for match in pattern.finditer(self._raw_bytes):
-                flag = match.group().decode("utf-8", errors="replace")
-                if flag not in flags:
-                    flags.append(flag)
-        return flags
+        """Search for CTF flag patterns in raw bytes (shared detector)."""
+        return find_flags(self._raw_bytes)
 
     # ------------------------------------------------------------------ #
     #  Step 5: Spectrogram generation                                      #
@@ -565,34 +553,23 @@ class AudioAnalyzer:
             payload_len = int(np.sum(header_bits.astype(np.uint32) * h_weights))
             if 1 <= payload_len <= n_bytes - 4:
                 payload = raw_bytes[4:4 + payload_len]
-                text = payload.decode("utf-8", errors="replace")
-                printable_ratio = sum(1 for c in text if c.isprintable()) / max(len(text), 1)
-                if printable_ratio > 0.7:
-                    result["readable_text"] = text[:500]
+                if printable_ratio(payload) > 0.9 and leading_text(payload, min_len=4):
+                    result["readable_text"] = payload.decode("ascii", errors="replace")[:500]
                     result["method"] = "audio_lsb_with_length_header"
                     result["payload_length"] = payload_len
 
-        # Also try raw extraction (no length header)
+        # Also try raw extraction (no length header): text at the start of the stream
         if not result["readable_text"]:
-            # Find first null terminator
             null_idx = raw_bytes.find(b"\x00")
-            if null_idx > 4:
-                candidate = raw_bytes[:null_idx]
-            else:
-                candidate = raw_bytes[:min(512, len(raw_bytes))]
-
-            text = candidate.decode("utf-8", errors="replace")
-            printable_ratio = sum(1 for c in text if c.isprintable()) / max(len(text), 1)
-            if printable_ratio > 0.7 and len(text.strip()) > 4:
+            candidate = raw_bytes[:null_idx] if null_idx > 4 else raw_bytes[:512]
+            text = leading_text(candidate, min_len=8)
+            if text:
                 result["readable_text"] = text.strip()[:500]
 
         result["raw_bytes_preview"] = raw_bytes[:64].hex()
-
-        # Check for flags in LSB data
-        for pattern in FLAG_PATTERNS:
-            for match in pattern.finditer(raw_bytes):
-                result["readable_text"] = match.group().decode("utf-8", errors="replace")
-                break
+        result["flags"] = find_flags(raw_bytes[:65536])
+        if result["flags"] and not result["readable_text"]:
+            result["readable_text"] = result["flags"][0]
 
         return result
 

@@ -3,15 +3,24 @@ PNG Analyzer for StegXtract.
 Parses PNG chunks manually, verifies CRCs, extracts text chunks, handles dimension verification and brute-forcing.
 """
 
+import os
 import zlib
 import struct
 from typing import Dict, Any, List
 
+
 class PNGAnalyzer:
     """Manages raw PNG chunk inspection and forensics."""
 
-    def __init__(self, filepath: str):
+    STANDARD_CHUNKS = {
+        "IHDR", "PLTE", "IDAT", "IEND", "cHRM", "gAMA", "iCCP", "sBIT", "sRGB",
+        "bKGD", "hIST", "tRNS", "pHYs", "sPLT", "tIME", "iTXt", "tEXt", "zTXt",
+        "eXIf", "cICP", "mDCv", "cLLi", "acTL", "fcTL", "fdAT",
+    }
+
+    def __init__(self, filepath: str, output_dir: str = None):
         self.filepath = filepath
+        self.output_dir = output_dir
 
     def parse_chunks(self) -> List[Dict[str, Any]]:
         """Parse all PNG chunks from file."""
@@ -199,51 +208,55 @@ class PNGAnalyzer:
         if calc_crc == stored_crc:
             return {"status": "IHDR CRC is valid. No dimension brute-force needed.", "dimensions": (width, height)}
 
-        # Perform brute force (Width x Height) up to 4000x4000
-        found = False
-        res_w = res_h = 0
-        
-        # Speed up by only iterating up to a reasonable limit
-        for w in range(1, 4000):
-            for h in range(1, 4000):
-                # Try height-only or width-only or both. First try fixing height keeping width same, then width keeping height same.
-                # Construct test payload
-                test_payload = struct.pack(">IIBBBBB", w, h, bit_depth, color_type, compression, filter_method, interlace)
-                test_crc = zlib.crc32(ihdr_type + test_payload) & 0xffffffff
-                if test_crc == stored_crc:
-                    found = True
-                    res_w, res_h = w, h
+        tail = struct.pack(">BBBBB", bit_depth, color_type, compression, filter_method, interlace)
+
+        def _match(w: int, h: int) -> bool:
+            return (zlib.crc32(ihdr_type + struct.pack(">II", w, h) + tail) & 0xffffffff) == stored_crc
+
+        res = None
+        # 1) Height only, then width only: the usual CTF trick crops one side.
+        for h in range(1, 16385):
+            if _match(width, h):
+                res = (width, h)
+                break
+        if res is None:
+            for w in range(1, 16385):
+                if _match(w, height):
+                    res = (w, height)
                     break
-            if found:
-                break
+        # 2) Both sides up to 4096 (incremental CRC: the width prefix is shared).
+        if res is None:
+            for w in range(1, 4097):
+                prefix = zlib.crc32(ihdr_type + struct.pack(">I", w))
+                for h in range(1, 4097):
+                    if (zlib.crc32(struct.pack(">I", h) + tail, prefix) & 0xffffffff) == stored_crc:
+                        res = (w, h)
+                        break
+                if res:
+                    break
 
-        if found:
-            return {
-                "status": "DIMENSIONS RECOVERED",
-                "original_dimensions": (width, height),
-                "correct_dimensions": (res_w, res_h),
-                "stored_crc": hex(stored_crc)
-            }
-        
-        # Try a quick brute-force: just fixing height (since it's a very common CTF trick to crop the height of flags)
-        found_h = False
-        for h in range(1, 10000):
-            test_payload = struct.pack(">IIBBBBB", width, h, bit_depth, color_type, compression, filter_method, interlace)
-            test_crc = zlib.crc32(ihdr_type + test_payload) & 0xffffffff
-            if test_crc == stored_crc:
-                found_h = True
-                res_h = h
-                break
+        if res is None:
+            return {"status": "Brute-force failed (No matching CRC found)"}
 
-        if found_h:
-            return {
-                "status": "DIMENSIONS RECOVERED (Height fixed)",
-                "original_dimensions": (width, height),
-                "correct_dimensions": (width, res_h),
-                "stored_crc": hex(stored_crc)
-            }
-
-        return {"status": "Brute-force failed (No matching CRC found)"}
+        result = {
+            "status": "DIMENSIONS RECOVERED",
+            "original_dimensions": (width, height),
+            "correct_dimensions": res,
+            "stored_crc": hex(stored_crc),
+        }
+        # Save a copy with the corrected IHDR so the hidden area can be viewed.
+        if self.output_dir:
+            try:
+                with open(self.filepath, "rb") as f:
+                    data = bytearray(f.read())
+                data[16:24] = struct.pack(">II", *res)
+                fixed = os.path.join(self.output_dir, "fixed_dimensions_" + os.path.basename(self.filepath))
+                with open(fixed, "wb") as f:
+                    f.write(bytes(data))
+                result["fixed_file"] = fixed
+            except OSError as exc:
+                result["fixed_file_error"] = str(exc)
+        return result
 
     def analyze(self) -> Dict[str, Any]:
         """Perform full PNG analysis."""
@@ -258,12 +271,18 @@ class PNGAnalyzer:
 
         # Check CRCs
         crc_failures = [c for c in chunks if not c.get("crc_valid", True)]
+        non_standard = [
+            {"type": c.get("type"), "offset": c.get("offset"), "size": c.get("length")}
+            for c in chunks if c.get("type") and c.get("type") not in self.STANDARD_CHUNKS
+        ]
 
         return {
             "chunks_count": len(chunks),
+            "chunk_types": [c.get("type") for c in chunks][:200],
             "ihdr": ihdr,
             "metadata_texts": texts,
             "idat_anomalies": idat,
             "crc_errors": crc_failures,
+            "non_standard_chunks": non_standard,
             "dimension_brute_force": bf_dim
         }

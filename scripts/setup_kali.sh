@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================
-# StegXtract v2.1 — Kali Linux / Debian / Ubuntu Auto-Setup
+# StegXtract v2.2 — Kali Linux / Debian / Ubuntu Auto-Setup
 # ============================================================
 # Usage: chmod +x setup_kali.sh && sudo ./setup_kali.sh
 
@@ -8,7 +8,7 @@ set -e
 
 echo ""
 echo "  ╔══════════════════════════════════════════════════╗"
-echo "  ║  StegXtract v2.1 — Auto Setup (Kali/Debian)     ║"
+echo "  ║  StegXtract v2.2 — Auto Setup (Kali/Debian)     ║"
 echo "  ╚══════════════════════════════════════════════════╝"
 echo ""
 
@@ -71,15 +71,16 @@ fi
 
 # Install Python dependencies
 info "Installing Python packages..."
+# Requirements are quoted: an unquoted ">=" is a shell redirection.
 pip3 install --quiet --break-system-packages \
-    Pillow>=10.0.0 \
-    numpy>=1.24.0 \
-    scipy>=1.10.0 \
-    fpdf2>=2.7.0 \
-    colorama>=0.4.6 \
-    matplotlib>=3.5.0 \
-    flask>=2.3.0 \
-    pyyaml>=6.0 \
+    "Pillow>=10.0.0" \
+    "numpy>=1.24.0" \
+    "scipy>=1.10.0" \
+    "fpdf2>=2.7.0" \
+    "colorama>=0.4.6" \
+    "matplotlib>=3.5.0" \
+    "flask>=2.2" \
+    "pyyaml>=6.0" \
     2>/dev/null || pip3 install --quiet \
     Pillow numpy scipy fpdf2 colorama matplotlib flask pyyaml
 

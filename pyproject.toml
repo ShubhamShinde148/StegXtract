@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stegxtract"
-version = "2.0.0"
-description = "Ultimate Steganography CTF Forensics Toolkit - A-to-Z comprehensive image & audio analysis"
+dynamic = ["version"]
+description = "Ultimate Steganography CTF Forensics Toolkit - A-to-Z comprehensive image, audio & video analysis"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.8"
@@ -54,15 +54,17 @@ dependencies = [
     "fpdf2>=2.7.0",
     "colorama>=0.4.6",
     "matplotlib>=3.5.0",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
-full = [
-    "matplotlib>=3.5.0",
+web = [
+    "flask>=2.2",
 ]
 
 [project.scripts]
 stegxtract = "stegxtract:main"
+stegxtract-web = "web_ui:main"
 
 [project.urls]
 Homepage = "https://github.com/ShubhamShinde148/StegXtract"
@@ -70,7 +72,11 @@ Repository = "https://github.com/ShubhamShinde148/StegXtract"
 "Bug Tracker" = "https://github.com/ShubhamShinde148/StegXtract/issues"
 
 [tool.setuptools]
-py-modules = ["stegxtract"]
+py-modules = ["stegxtract", "web_ui"]
+
+[tool.setuptools.dynamic]
+version = {attr = "utils.version.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["."]
+include = ["core*", "report*", "utils*"]

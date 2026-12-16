@@ -1,26 +1,22 @@
 """
-StegXtract v2.1 — Master Scanner Orchestrator
-===============================================
+StegXtract — Master Scanner Orchestrator
+=========================================
 
-Runs all analyzer modules in sequence, counts findings, aggregates results,
-and respects scan mode (quick/normal/deep/nuclear).
+Runs the analyzer modules in sequence, turns their results into severity-
+tagged findings, de-duplicates flags across modules, and respects the scan
+mode (quick / normal / deep / nuclear).
 
-Scan Steps:
-  1. File Analysis           7. Statistical Pixel Analysis
-  2. Metadata Analysis       8. Visual Analysis (skippable)
-  3. Strings Analysis        9. Embedded Files Extraction
-  4. Hex Analysis           10. Encoding Detection
-  5. Format-Specific        11. External Tools (skippable)
-  6. LSB Analysis           12. Audio Analysis (if audio)
-                            13. Video Analysis (if video)
-                            14. DCT Analysis (if JPEG)
-                            15. Nuclear Scan (if nuclear mode)
+Steps (only the ones that apply to the file are run and counted):
+  File analysis, Metadata, Strings, Hex, Format-specific (PNG/JPEG+DCT/GIF),
+  LSB*, Statistical pixel analysis*, Visual*, Embedded files, Encoding
+  detection, External tools, Audio (audio files), Video (video/GIF files),
+  Nuclear (nuclear mode).            * image files only
 """
 
 import os
 import time
 import logging
-from typing import Any, Dict
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .file_analyzer import FileAnalyzer
 from .metadata_analyzer import MetadataAnalyzer
@@ -36,33 +32,43 @@ from .embedded_analyzer import EmbeddedAnalyzer
 from .encoding_detector import EncodingDetector
 from .external_tools import ExternalToolsRunner
 
-# Audio analyzer — optional import (may not exist yet)
 try:
     from .audio_analyzer import AudioAnalyzer
     _HAS_AUDIO = True
 except ImportError:
     _HAS_AUDIO = False
 
-# Video analyzer — optional import
 try:
     from .video_analyzer import VideoAnalyzer
     _HAS_VIDEO = True
 except ImportError:
     _HAS_VIDEO = False
 
-# DCT analyzer — optional import
 try:
     from .dct_analyzer import DCTAnalyzer
     _HAS_DCT = True
 except ImportError:
     _HAS_DCT = False
 
-from utils.colors import (
-    banner, success, error, info, warning,
-    section_header, finding, progress,
-)
+from utils.colors import banner, success, error, info, warning, section_header, finding, progress
+from utils.config import cfg
+from utils.flags import find_flags
+from utils.version import __version__
 
 logger = logging.getLogger("stegxtract.scanner")
+
+AUDIO_EXTS = {".wav", ".mp3", ".flac", ".ogg", ".aiff", ".aac", ".wma", ".m4a"}
+VIDEO_EXTS = {".gif", ".mp4", ".avi", ".mkv", ".webm", ".mov", ".flv"}
+# Formats whose payload is compressed, so high entropy is expected.
+_COMPRESSED_TYPES = ("png", "jpeg", "jpg", "gif", "webp", "heic", "avif", "zip", "rar",
+                     "7z", "pdf", "mp3", "ogg", "flac", "mp4")
+# External tools whose success means data was actually recovered.
+_EXTRACTION_TOOLS = {"steghide", "stegseek", "outguess", "jsteg", "openstego",
+                     "stegcracker", "foremost", "strings"}
+
+
+class FileTooLargeError(ValueError):
+    """Raised when the target exceeds ``scan.max_file_size_mb``."""
 
 
 class StegXtractScanner:
@@ -71,19 +77,16 @@ class StegXtractScanner:
     Parameters
     ----------
     filepath : str
-        Path to the image to scan.
+        Path to the file to scan.
     output_dir : str, optional
-        Where to write reports and extracted files.
+        Where to write reports and extracted files. Defaults to
+        ``<output.default_dir>/<file stem>``.
     mode : str
-        ``'quick'`` — skip slow operations (pixel stats, visual, deep LSB).
-        ``'normal'`` — standard analysis.
-        ``'deep'`` — exhaustive brute-force, all traversals, max analysis.
+        ``quick`` | ``normal`` | ``deep`` | ``nuclear``.
     wordlist : str, optional
-        Custom wordlist path for brute-force attacks.
-    no_visual : bool
-        Skip visual analysis (bit planes, channels).
-    no_external : bool
-        Skip running external CLI tools.
+        Custom wordlist path for password brute-force.
+    no_visual / no_external : bool
+        Skip visual analysis / external CLI tools.
     """
 
     def __init__(
@@ -97,78 +100,99 @@ class StegXtractScanner:
     ):
         self.filepath = os.path.abspath(filepath)
         self.filename = os.path.basename(filepath)
+        base_out = cfg("output.default_dir", "output") or "output"
         self.output_dir = os.path.abspath(
-            output_dir or os.path.join("output", os.path.splitext(self.filename)[0])
+            output_dir or os.path.join(base_out, os.path.splitext(self.filename)[0])
         )
         self.mode = mode
         self.wordlist = wordlist
         self.no_visual = no_visual
         self.no_external = no_external
         self.results: Dict[str, Any] = {}
-        self.findings_count = {
-            "critical": 0,
-            "high": 0,
-            "medium": 0,
-            "low": 0,
-            "info": 0,
-        }
+        self.findings_count = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+        self.findings: List[Dict[str, str]] = []
+        self.flags: Dict[str, List[str]] = {}
         self.scan_duration = 0.0
-        os.makedirs(self.output_dir, exist_ok=True)
 
     # ------------------------------------------------------------------ #
     #  Helpers                                                            #
     # ------------------------------------------------------------------ #
-
-    def _detect_image_type(self) -> str:
-        """Determine image format from magic bytes in the file_analysis results."""
-        # Reuse Step 1 results if available, avoid redundant FileAnalyzer
-        fa_res = self.results.get("file_analysis", {})
-        magic_info = fa_res.get("magic_bytes", {})
-        desc = magic_info.get("detected_type", "").lower()
-
-        if not desc:
-            # Fallback: quick magic byte check
-            try:
-                analyzer = FileAnalyzer(self.filepath)
-                res = analyzer.detect_magic_bytes()
-                desc = res.get("detected_type", "").lower()
-            except Exception:
-                return "unknown"
-
-        for fmt in ("png", "jpeg", "jpg", "gif", "bmp", "tiff", "webp"):
-            if fmt in desc:
-                return "jpeg" if fmt == "jpg" else fmt
-        # Audio formats
-        for fmt in ("wav", "mp3", "flac", "ogg", "aiff"):
-            if fmt in desc:
-                return fmt
-        return "unknown"
-
-    def _is_audio_file(self) -> bool:
-        """Check if the target file is an audio file."""
-        ext = os.path.splitext(self.filepath)[1].lower()
-        audio_exts = {'.wav', '.mp3', '.flac', '.ogg', '.aiff', '.aac', '.wma', '.m4a'}
-        if ext in audio_exts:
-            return True
-        fa_res = self.results.get("file_analysis", {})
-        desc = fa_res.get("magic_bytes", {}).get("detected_type", "").lower()
-        return any(fmt in desc for fmt in ("wav", "audio", "mp3", "flac", "ogg", "aiff"))
-
-    def _is_video_file(self) -> bool:
-        """Check if the target file is a video file."""
-        ext = os.path.splitext(self.filepath)[1].lower()
-        video_exts = {'.gif', '.mp4', '.avi', '.mkv', '.webm', '.mov', '.flv'}
-        if ext in video_exts:
-            return True
-        fa_res = self.results.get("file_analysis", {})
-        desc = fa_res.get("magic_bytes", {}).get("detected_type", "").lower()
-        return any(fmt in desc for fmt in ("mp4", "avi", "mkv", "webm", "mov", "video"))
 
     def increment_findings(self, severity: str) -> None:
         """Increment the finding counter for a severity level."""
         sev = severity.lower()
         if sev in self.findings_count:
             self.findings_count[sev] += 1
+
+    def add_finding(self, severity: str, title: str, detail: str = "", source: str = "") -> None:
+        """Record, count and print one finding."""
+        sev = severity.lower()
+        self.increment_findings(sev)
+        self.findings.append({"severity": sev, "title": title, "detail": detail, "source": source})
+        finding(sev, title, detail)
+
+    def add_flag(self, flag: str, source: str) -> None:
+        """Report a flag once; later sightings only add their source."""
+        flag = str(flag).strip()
+        if not flag:
+            return
+        if flag in self.flags:
+            if source not in self.flags[flag]:
+                self.flags[flag].append(source)
+            return
+        self.flags[flag] = [source]
+        self.add_finding("critical", "CTF FLAG FOUND", f"{flag}   (in {source})", source)
+
+    def add_flags(self, flags, source: str) -> None:
+        for f in flags or []:
+            self.add_flag(f, source)
+
+    def _detected_type(self) -> str:
+        fa_res = self.results.get("file_analysis", {})
+        return str(fa_res.get("magic_bytes", {}).get("detected_type", "")).lower()
+
+    def _detect_image_type(self) -> str:
+        """Image format from magic bytes (falls back to a fresh header read)."""
+        desc = self._detected_type()
+        if not desc:
+            try:
+                desc = FileAnalyzer(self.filepath).detect_magic_bytes().get("detected_type", "").lower()
+            except Exception:
+                return "unknown"
+        for fmt in ("png", "jpeg", "jpg", "gif", "bmp", "tiff", "webp"):
+            if fmt in desc:
+                return "jpeg" if fmt == "jpg" else fmt
+        for fmt in ("wav", "mp3", "flac", "ogg", "aiff"):
+            if fmt in desc:
+                return fmt
+        return "unknown"
+
+    def _ext(self) -> str:
+        return os.path.splitext(self.filepath)[1].lower()
+
+    def _is_audio_file(self) -> bool:
+        if self._ext() in AUDIO_EXTS:
+            return True
+        desc = self._detected_type()
+        return any(fmt in desc for fmt in ("wav audio", "audio", "mp3", "flac", "ogg", "aiff"))
+
+    def _is_video_file(self) -> bool:
+        if self._ext() in VIDEO_EXTS:
+            return True
+        desc = self._detected_type()
+        return any(fmt in desc for fmt in ("mp4", "avi", "mkv", "webm", "mov", "video"))
+
+    def _is_image_file(self) -> bool:
+        """True when Pillow can decode the file as a still image."""
+        if self._is_audio_file():
+            return False
+        try:
+            from PIL import Image
+            with Image.open(self.filepath) as im:
+                im.verify()
+            return True
+        except Exception:
+            return False
 
     def _is_quick(self) -> bool:
         return self.mode == "quick"
@@ -179,624 +203,458 @@ class StegXtractScanner:
     def _is_nuclear(self) -> bool:
         return self.mode == "nuclear"
 
+    def _check_size(self) -> None:
+        limit_mb = cfg("scan.max_file_size_mb", 100) or 0
+        size = os.path.getsize(self.filepath)
+        if limit_mb and size > float(limit_mb) * 1024 * 1024:
+            raise FileTooLargeError(
+                f"{self.filename} is {size / 1048576:.1f} MB, above the "
+                f"scan.max_file_size_mb limit of {limit_mb} MB (raise it in config/settings.yaml)"
+            )
+
     # ------------------------------------------------------------------ #
     #  Master Scan                                                        #
     # ------------------------------------------------------------------ #
 
     def scan(self) -> Dict[str, Any]:
-        """Orchestrate all scans sequentially and return aggregated results."""
+        """Run every applicable step and return the aggregated results."""
+        self._check_size()
+        os.makedirs(self.output_dir, exist_ok=True)  # only for files we actually scan
         banner()
-        info(f"Starting A-to-Z comprehensive scan of: {self.filepath}")
-        info(f"Output reports and extracted files will be saved in: {self.output_dir}")
+        info(f"StegXtract v{__version__} — scanning: {self.filepath}")
+        info(f"Output folder: {self.output_dir}")
         info(f"Scan mode: {self.mode.upper()}")
         print("-" * 75)
-
         self.start_time = time.time()
 
-        # Calculate total steps dynamically
-        steps_total = 11  # base: 11 steps
-        skip_visual = self.no_visual or self._is_quick()
-        skip_external = self.no_external
         is_audio = self._is_audio_file()
-
         is_video = self._is_video_file()
+        is_image = self._is_image_file()
+        skip_visual = self.no_visual or self._is_quick() or not cfg("output.save_visual", True)
 
-        if skip_visual:
-            steps_total -= 1
-        if skip_external:
-            steps_total -= 1
+        # (progress label, results key, step function)
+        steps: List[Tuple[str, str, Callable[[], None]]] = [
+            ("File Analysis", "file_analysis", self._step_file),
+            ("Metadata Analysis", "metadata_analysis", self._step_metadata),
+            ("Strings Analysis", "strings_analysis", self._step_strings),
+            ("Hex Analysis", "hex_analysis", self._step_hex),
+            ("Format-Specific Analysis", "format_specific", self._step_format),
+        ]
+        if is_image:
+            steps.append(("LSB Analysis", "lsb_analysis", self._step_lsb))
+            steps.append(("Statistical Pixel Analysis", "pixel_analysis", self._step_pixel))
+            if not skip_visual:
+                steps.append(("Visual Analysis", "visual_analysis", self._step_visual))
+        steps.append(("Embedded File Carving", "embedded_analysis", self._step_embedded))
+        steps.append(("Encoding Detection", "encoding_detection", self._step_encoding))
+        if not self.no_external:
+            steps.append(("External Tools", "external_tools", self._step_external))
         if is_audio and _HAS_AUDIO:
-            steps_total += 1  # Add audio step
+            steps.append(("Audio Analysis", "audio_analysis", self._step_audio))
         if is_video and _HAS_VIDEO:
-            steps_total += 1  # Add video step
-
-        # JPEG DCT analysis step
-        is_jpeg = os.path.splitext(self.filepath)[1].lower() in ('.jpg', '.jpeg')
-        if is_jpeg and _HAS_DCT:
-            steps_total += 1
-
-        # Nuclear mode adds extra step
+            steps.append(("Video Frame Analysis", "video_analysis", self._step_video))
         if self._is_nuclear():
-            steps_total += 1
+            steps.append(("Nuclear Analysis", "nuclear_analysis", self._step_nuclear))
 
-        curr_step = 1
-
-        # ============================================================== #
-        #  Step 1: File Analysis                                          #
-        # ============================================================== #
-        progress(curr_step, steps_total, "Running File Analysis...")
-        try:
-            fa = FileAnalyzer(self.filepath)
-            self.results["file_analysis"] = fa.analyze()
-
-            fa_res = self.results["file_analysis"]
-            # Extension mismatch
-            ext_mis = fa_res.get("extension_mismatch", {})
-            if ext_mis.get("mismatch"):
-                self.increment_findings("high")
-                finding("high", "Extension Mismatch",
-                    f"Magic bytes claim {ext_mis.get('detected_type')} but extension is {ext_mis.get('extension')}")
-            # Appended data after EOF
-            trailer = fa_res.get("trailer_analysis", fa_res.get("trailer", {}))
-            if trailer.get("has_appended_data"):
-                self.increment_findings("high")
-                finding("high", "Appended Data Detected",
-                    f"{trailer.get('appended_bytes_count', '?')} bytes found after logical EOF")
-            # High entropy
-            ent = fa_res.get("entropy", {})
-            if isinstance(ent, dict) and ent.get("entropy", 0) > 7.9:
-                self.increment_findings("medium")
-                finding("medium", "High Shannon Entropy",
-                    f"File entropy is {ent['entropy']:.4f} — possible encryption/compression")
-            # Dual headers
-            dual = fa_res.get("dual_headers", {})
-            if isinstance(dual, dict) and dual.get("found"):
-                self.increment_findings("high")
-                finding("high", "Dual Headers Detected",
-                    f"Multiple file signatures found: {dual.get('details', '')}")
-            # Polyglot
-            poly = fa_res.get("polyglot", {})
-            if isinstance(poly, dict) and poly.get("is_polyglot"):
-                self.increment_findings("critical")
-                finding("critical", "Polyglot File Detected",
-                    f"File is valid as multiple formats: {poly.get('formats', '')}")
-            # Entropy anomalies
-            anom = fa_res.get("entropy_anomalies", {})
-            if isinstance(anom, dict) and anom.get("anomalous_blocks"):
-                self.increment_findings("medium")
-                finding("medium", "Entropy Anomaly Zones",
-                    f"{len(anom['anomalous_blocks'])} suspicious high-entropy blocks detected")
-        except Exception as e:
-            self.results["file_analysis"] = {"error": str(e)}
-            error(f"File analysis failed: {str(e)}")
-        curr_step += 1
-
-        # ============================================================== #
-        #  Step 2: Metadata Analysis                                      #
-        # ============================================================== #
-        progress(curr_step, steps_total, "Running Metadata Analysis...")
-        try:
-            ma = MetadataAnalyzer(self.filepath, self.output_dir)
-            self.results["metadata_analysis"] = ma.analyze()
-
-            ma_res = self.results["metadata_analysis"]
-            # GPS
-            gps_info = ma_res.get("gps", ma_res.get("exif_analysis", {}).get("gps", {}))
-            if gps_info and isinstance(gps_info, dict) and "latitude" in gps_info:
-                self.increment_findings("medium")
-                finding("medium", "GPS Location Found",
-                    f"Coordinates: {gps_info['latitude']}, {gps_info['longitude']}")
-            # Suspicious metadata
-            anomalies = ma_res.get("anomalies", ma_res.get("suspicious_metadata", {}))
-            if isinstance(anomalies, dict):
-                warnings_list = anomalies.get("warnings", anomalies.get("suspicious", []))
-                if isinstance(warnings_list, list):
-                    for w in warnings_list[:5]:
-                        self.increment_findings("medium")
-                        finding("medium", "Suspicious Metadata", str(w))
-                elif warnings_list:
-                    self.increment_findings("medium")
-                    finding("medium", "Suspicious Metadata Tags Detected", "")
-            # Thumbnail mismatch
-            thumb = ma_res.get("thumbnail", {})
-            if isinstance(thumb, dict) and thumb.get("mismatch"):
-                self.increment_findings("high")
-                finding("high", "Thumbnail/Image Mismatch",
-                    "Embedded thumbnail differs from main image — possible tampering")
-        except Exception as e:
-            self.results["metadata_analysis"] = {"error": str(e)}
-            error(f"Metadata analysis failed: {str(e)}")
-        curr_step += 1
-
-        # ============================================================== #
-        #  Step 3: Strings Analysis                                       #
-        # ============================================================== #
-        progress(curr_step, steps_total, "Running Strings Analysis...")
-        try:
-            sa = StringAnalyzer(self.filepath)
-            self.results["strings_analysis"] = sa.analyze()
-
-            sa_res = self.results["strings_analysis"]
-            if sa_res.get("flags_found"):
-                for f in sa_res["flags_found"]:
-                    self.increment_findings("critical")
-                    finding("critical", "CTF FLAG DETECTED IN STRINGS", f)
-            if sa_res.get("base64_strings"):
-                for b in sa_res["base64_strings"][:5]:
-                    self.increment_findings("medium")
-                    finding("medium", "Base64 Decoded",
-                        f"'{b.get('encoded', '')[:60]}' → '{b.get('decoded', '')[:60]}'")
-            if sa_res.get("urls"):
-                for u in sa_res["urls"][:3]:
-                    self.increment_findings("low")
-                    finding("low", "URL Found", str(u))
-        except Exception as e:
-            self.results["strings_analysis"] = {"error": str(e)}
-            error(f"Strings analysis failed: {str(e)}")
-        curr_step += 1
-
-        # ============================================================== #
-        #  Step 4: Hex Analysis                                           #
-        # ============================================================== #
-        progress(curr_step, steps_total, "Running Hex Analysis...")
-        try:
-            ha = HexAnalyzer(self.filepath)
-            self.results["hex_analysis"] = ha.analyze()
-
-            ha_res = self.results["hex_analysis"]
-            if ha_res.get("embedded_signatures"):
-                for sig in ha_res["embedded_signatures"][:5]:
-                    self.increment_findings("medium")
-                    finding("medium", "Embedded Signature",
-                        f"Found {sig.get('name', '?')} at offset {sig.get('offset', '?')}")
-        except Exception as e:
-            self.results["hex_analysis"] = {"error": str(e)}
-            error(f"Hex analysis failed: {str(e)}")
-        curr_step += 1
-
-        # ============================================================== #
-        #  Step 5: Format-Specific Analysis                               #
-        # ============================================================== #
-        img_type = self._detect_image_type()
-        progress(curr_step, steps_total, f"Running Format-Specific Analysis ({img_type.upper()})...")
-        try:
-            if img_type == "png":
-                pa = PNGAnalyzer(self.filepath)
-                self.results["format_specific"] = pa.analyze()
-                pa_res = self.results["format_specific"]
-                # CRC errors
-                if pa_res.get("crc_errors"):
-                    for err in pa_res["crc_errors"]:
-                        self.increment_findings("high")
-                        finding("high", "PNG Chunk CRC Mismatch",
-                            f"Chunk {err.get('type', '?')} at offset {err.get('offset', '?')} has corrupted CRC")
-                # Dimension brute-force
-                dim_bf = pa_res.get("dimension_brute_force", {})
-                if dim_bf.get("status") == "DIMENSIONS RECOVERED":
-                    self.increment_findings("critical")
-                    finding("critical", "PNG Dimensions Recovered",
-                        f"Original: {dim_bf.get('original_dimensions')} → Corrected: {dim_bf.get('correct_dimensions')}")
-                # Hidden/custom chunks
-                if pa_res.get("non_standard_chunks"):
-                    for chunk in pa_res["non_standard_chunks"][:3]:
-                        self.increment_findings("medium")
-                        finding("medium", "Non-Standard PNG Chunk",
-                            f"Chunk type: {chunk.get('type', '?')} ({chunk.get('size', '?')} bytes)")
-                # tEXt data
-                if pa_res.get("text_chunks"):
-                    for tc in pa_res["text_chunks"][:3]:
-                        self.increment_findings("info")
-                        finding("info", "PNG Text Chunk",
-                            f"{tc.get('keyword', '?')}: {str(tc.get('text', ''))[:80]}")
-
-            elif img_type == "jpeg":
-                ja = JPEGAnalyzer(self.filepath, self.output_dir)
-                self.results["format_specific"] = ja.analyze()
-                ja_res = self.results["format_specific"]
-                # COM comments
-                if ja_res.get("comments"):
-                    for c in ja_res["comments"]:
-                        self.increment_findings("medium")
-                        finding("medium", "JPEG Comment Found", str(c)[:100])
-                # Suspicious quantization tables
-                if ja_res.get("suspicious_quantization"):
-                    self.increment_findings("medium")
-                    finding("medium", "Suspicious JPEG Quantization",
-                        "Quantization tables suggest possible steganographic modification")
-                # Embedded thumbnails
-                if ja_res.get("thumbnails_extracted"):
-                    self.increment_findings("info")
-                    finding("info", "JPEG Thumbnail Extracted",
-                        f"{len(ja_res['thumbnails_extracted'])} thumbnail(s) saved")
-
-                # Run DCT analysis inline for JPEG
-                if _HAS_DCT:
-                    try:
-                        dct = DCTAnalyzer(self.filepath, self.output_dir)
-                        self.results["dct_analysis"] = dct.analyze()
-                        dct_res = self.results["dct_analysis"]
-                        # JSteg
-                        jsteg = dct_res.get("jsteg_detection", {})
-                        if jsteg.get("detected"):
-                            self.increment_findings("critical")
-                            finding("critical", "JSteg Embedding Detected",
-                                f"Chi² p-value={jsteg.get('p_value', '?')} — confidence {jsteg.get('confidence', 0)}%")
-                        # F5
-                        f5 = dct_res.get("f5_detection", {})
-                        if f5.get("detected"):
-                            self.increment_findings("critical")
-                            finding("critical", "F5 Embedding Detected",
-                                f"Zero-coefficient anomaly — confidence {f5.get('confidence', 0)}%")
-                        # OutGuess
-                        og = dct_res.get("outguess_detection", {})
-                        if og.get("detected"):
-                            self.increment_findings("high")
-                            finding("high", "OutGuess Embedding Detected",
-                                f"Histogram discontinuity — confidence {og.get('confidence', 0)}%")
-                    except Exception as e:
-                        self.results["dct_analysis"] = {"error": str(e)}
-                        logger.debug("DCT analysis failed: %s", e)
-
-            elif img_type == "gif":
-                ga = GIFAnalyzer(self.filepath, self.output_dir)
-                self.results["format_specific"] = ga.analyze()
-                ga_res = self.results["format_specific"]
-                # Frame timing data (binary encoding)
-                if ga_res.get("timing_data"):
-                    td = ga_res["timing_data"]
-                    if td.get("suspicious"):
-                        self.increment_findings("high")
-                        finding("high", "GIF Frame Timing Anomaly",
-                            "Frame delays may encode hidden data")
-                # Comments
-                if ga_res.get("comments"):
-                    for c in ga_res["comments"][:3]:
-                        self.increment_findings("medium")
-                        finding("medium", "GIF Comment Found", str(c)[:100])
-                # Multiple frames
-                if ga_res.get("frame_count", 0) > 1:
-                    self.increment_findings("info")
-                    finding("info", "Animated GIF",
-                        f"{ga_res['frame_count']} frames detected")
-                # Palette analysis
-                pal = ga_res.get("palette_analysis", {})
-                if isinstance(pal, dict) and pal.get("suspicious"):
-                    n_dupes = len(pal.get("exact_duplicates", []))
-                    n_near = len(pal.get("near_duplicates", []))
-                    self.increment_findings("high")
-                    finding("high", "GIF Palette Anomaly",
-                        f"{n_dupes} exact + {n_near} near-duplicate colors \u2014 possible palette stego")
-                pal_ord = ga_res.get("palette_ordering", {})
-                if isinstance(pal_ord, dict) and pal_ord.get("shuffled_indicator"):
-                    self.increment_findings("medium")
-                    finding("medium", "GIF Palette Shuffled",
-                        f"Palette ordering is unnatural (avg distance={pal_ord.get('avg_consecutive_distance', '?')})")
-
-            else:
-                self.results["format_specific"] = {"status": f"No specific analyzer for format: {img_type}"}
-        except Exception as e:
-            self.results["format_specific"] = {"error": str(e)}
-            error(f"Format-specific analysis failed: {str(e)}")
-        curr_step += 1
-
-        # ============================================================== #
-        #  Step 6: LSB Analysis                                           #
-        # ============================================================== #
-        progress(curr_step, steps_total, "Running LSB (Least Significant Bit) Analysis...")
-        try:
-            lsba = LSBAnalyzer(self.filepath, self.output_dir)
-            self.results["lsb_analysis"] = lsba.analyze()
-
-            lsb_res = self.results["lsb_analysis"]
-            if lsb_res.get("flags_found"):
-                for fl in lsb_res["flags_found"]:
-                    self.increment_findings("critical")
-                    finding("critical", "CTF FLAG DETECTED IN LSB", fl)
-            if lsb_res.get("payload_detected"):
-                self.increment_findings("high")
-                finding("high", "LSB Payload Detected",
-                    "Length header found — structured data embedded in LSB")
-            if lsb_res.get("successful_extractions"):
-                for ext_txt in lsb_res["successful_extractions"][:5]:
-                    self.increment_findings("high")
-                    ch_key = ext_txt.get("channel_key", "?")
-                    preview = ext_txt.get("text_preview", "")[:100]
-                    finding("high", "Readable LSB Payload Found",
-                        f"{ch_key} plane: {preview}")
-        except Exception as e:
-            self.results["lsb_analysis"] = {"error": str(e)}
-            error(f"LSB analysis failed: {str(e)}")
-        curr_step += 1
-
-        # ============================================================== #
-        #  Step 7: Statistical Pixel Analysis                             #
-        # ============================================================== #
-        progress(curr_step, steps_total, "Running Statistical Pixel Analysis (Chi-Square / RS / SPA)...")
-        try:
-            pixa = PixelAnalyzer(self.filepath)
-            self.results["pixel_analysis"] = pixa.analyze()
-
-            pix_res = self.results["pixel_analysis"]
-            # Chi-square checks
-            chi_sq = pix_res.get("chi_square", {})
-            chi_channels = chi_sq.get("channels", chi_sq) if isinstance(chi_sq, dict) else {}
-            if isinstance(chi_channels, dict):
-                for name, v in chi_channels.items():
-                    if isinstance(v, dict) and "likely_stego" in v.get("verdict", ""):
-                        self.increment_findings("high")
-                        finding("high", f"Chi-Square Stego Detection: {name}",
-                            f"P-Value: {v.get('p_value', '?')} — LSB Stego highly probable")
-
-            # RS analysis checks
-            rs = pix_res.get("rs_analysis", {})
-            rs_channels = rs.get("channels", rs) if isinstance(rs, dict) else {}
-            if isinstance(rs_channels, dict):
-                for name, v in rs_channels.items():
-                    if isinstance(v, dict) and "likely_stego" in v.get("verdict", ""):
-                        est = v.get("estimated_message_length", 0) or 0
-                        self.increment_findings("high")
-                        finding("high", f"RS-Analysis Stego Detection: {name}",
-                            f"Estimated Payload: {est * 100:.2f}%")
-
-            # Sample Pairs Analysis
-            spa = pix_res.get("sample_pairs", {})
-            if isinstance(spa, dict) and spa.get("overall_verdict") == "likely_stego":
-                self.increment_findings("high")
-                finding("high", "Sample Pairs Analysis: Stego Detected",
-                    "SPA indicates LSB embedding with high confidence")
-
-            # Sliding chi-square
-            sliding = pix_res.get("sliding_chi_square", {})
-            if isinstance(sliding, dict) and sliding.get("embedding_cutoff_detected"):
-                self.increment_findings("medium")
-                finding("medium", "Embedding Cutoff Detected",
-                    f"Payload likely ends around pixel {sliding.get('estimated_cutoff_pixel', '?')}")
-
-        except Exception as e:
-            self.results["pixel_analysis"] = {"error": str(e)}
-            error(f"Statistical pixel analysis failed: {str(e)}")
-        curr_step += 1
-
-        # ============================================================== #
-        #  Step 8: Visual Analysis (skippable)                            #
-        # ============================================================== #
-        if not skip_visual:
-            progress(curr_step, steps_total, "Generating Visual Analysis (Bit planes, Channels)...")
+        total = len(steps)
+        for i, (name, key, fn) in enumerate(steps, 1):
+            progress(i, total, f"{name}...")
             try:
-                va = VisualAnalyzer(self.filepath, self.output_dir)
-                self.results["visual_analysis"] = va.analyze()
-            except Exception as e:
-                self.results["visual_analysis"] = {"error": str(e)}
-                error(f"Visual analysis failed: {str(e)}")
-            curr_step += 1
+                fn()
+            except Exception as exc:  # one failing module never stops the scan
+                self.results.setdefault(key, {"error": str(exc)})
+                error(f"{name} failed: {exc}")
+                logger.debug("%s failed", name, exc_info=True)
 
-        # ============================================================== #
-        #  Step 9: Embedded Files Extraction                              #
-        # ============================================================== #
-        progress(curr_step, steps_total, "Scanning for Embedded Files (Data Carving)...")
-        try:
-            ea = EmbeddedAnalyzer(self.filepath, self.output_dir)
-            self.results["embedded_analysis"] = ea.analyze()
-
-            ea_res = self.results["embedded_analysis"]
-            if ea_res.get("extracted_files"):
-                for ex in ea_res["extracted_files"]:
-                    self.increment_findings("critical")
-                    finding("critical", "Embedded File Carved & Extracted",
-                        f"Type: {ex.get('name', '?')} ({ex.get('size_bytes', '?')} bytes) → {ex.get('saved_path', '')}")
-            if ea_res.get("findings"):
-                for sig in ea_res["findings"]:
-                    if not ea_res.get("extracted_files"):
-                        self.increment_findings("medium")
-                        finding("medium", "Embedded Signature Found",
-                            f"{sig.get('name', '?')} at offset {sig.get('offset', '?')}")
-        except Exception as e:
-            self.results["embedded_analysis"] = {"error": str(e)}
-            error(f"Embedded analysis failed: {str(e)}")
-        curr_step += 1
-
-        # ============================================================== #
-        #  Step 10: Encoding Detection (NEW — was orphaned!)              #
-        # ============================================================== #
-        progress(curr_step, steps_total, "Running Encoding Detection (Base64/Morse/ROT/Braille)...")
-        try:
-            # Gather all strings found so far for encoding analysis
-            all_strings = []
-            sa_res = self.results.get("strings_analysis", {})
-            if isinstance(sa_res, dict):
-                all_strings.extend(sa_res.get("ascii_strings", [])[:200])
-                all_strings.extend(sa_res.get("unicode_strings", [])[:100])
-            # Also check hex analysis for appended data
-            ha_res = self.results.get("hex_analysis", {})
-            if isinstance(ha_res, dict):
-                appended = ha_res.get("appended_data_preview", "")
-                if appended:
-                    all_strings.append(appended)
-
-            combined_text = "\n".join(str(s) for s in all_strings)
-            if combined_text.strip():
-                enc = EncodingDetector(text=combined_text)
-                self.results["encoding_detection"] = enc.analyze()
-
-                enc_res = self.results["encoding_detection"]
-                if enc_res.get("flags_found"):
-                    for f in enc_res["flags_found"]:
-                        self.increment_findings("critical")
-                        finding("critical", "FLAG FOUND VIA ENCODING DECODE", f)
-                if enc_res.get("decoded_results"):
-                    for dr in enc_res["decoded_results"][:5]:
-                        conf = dr.get("confidence", 0)
-                        if conf > 0.5:
-                            self.increment_findings("medium")
-                            finding("medium", f"Encoding Decoded: {dr.get('encoding_type', '?')}",
-                                f"Confidence: {conf:.0%} — {str(dr.get('decoded_data', ''))[:80]}")
-            else:
-                self.results["encoding_detection"] = {"status": "No text data to analyze"}
-        except Exception as e:
-            self.results["encoding_detection"] = {"error": str(e)}
-            error(f"Encoding detection failed: {str(e)}")
-        curr_step += 1
-
-        # ============================================================== #
-        #  Step 11: External Tools (skippable)                            #
-        # ============================================================== #
-        if not skip_external:
-            progress(curr_step, steps_total, "Running External CLI Tools...")
-            try:
-                runner = ExternalToolsRunner(self.filepath, self.output_dir, self.wordlist)
-                self.results["external_tools"] = runner.analyze()
-
-                ext_res = self.results["external_tools"]
-                if isinstance(ext_res, dict):
-                    for t_name, t_val in ext_res.items():
-                        if isinstance(t_val, dict) and t_val.get("status") == "success":
-                            findings_list = t_val.get("findings", [])
-                            if findings_list:
-                                self.increment_findings("critical")
-                                finding("critical", f"External Tool Success: {t_name}",
-                                    f"{len(findings_list)} finding(s) — check report for details")
-            except Exception as e:
-                self.results["external_tools"] = {"error": str(e)}
-                error(f"External tools failed: {str(e)}")
-            curr_step += 1
-
-        # ============================================================== #
-        #  Step 12: Audio Analysis (if audio file)                        #
-        # ============================================================== #
-        if is_audio and _HAS_AUDIO:
-            progress(curr_step, steps_total, "Running Audio Steganography Analysis...")
-            try:
-                audio = AudioAnalyzer(self.filepath, self.output_dir)
-                self.results["audio_analysis"] = audio.analyze()
-
-                audio_res = self.results["audio_analysis"]
-                # Spectrogram
-                spec_files = audio_res.get("spectrogram_files", [])
-                if spec_files:
-                    self.increment_findings("info")
-                    finding("info", "Spectrogram Generated",
-                        f"{len(spec_files)} spectrogram image(s) saved — check for hidden text")
-                # Flags
-                for f in audio_res.get("flags_found", []):
-                    self.increment_findings("critical")
-                    finding("critical", "CTF Flag Found in Audio", f)
-                # DTMF
-                dtmf = audio_res.get("dtmf_decoded", "")
-                if dtmf:
-                    self.increment_findings("high")
-                    finding("high", "DTMF Tones Decoded", dtmf)
-                # Morse
-                morse = audio_res.get("morse_decoded", "")
-                if morse:
-                    self.increment_findings("high")
-                    finding("high", "Morse Code Decoded", morse)
-                # LSB
-                lsb_audio = audio_res.get("lsb_extraction", {})
-                if isinstance(lsb_audio, dict) and lsb_audio.get("readable_text"):
-                    self.increment_findings("high")
-                    finding("high", "Audio LSB Payload Found",
-                        lsb_audio.get("readable_text", "")[:80])
-            except Exception as e:
-                self.results["audio_analysis"] = {"error": str(e)}
-                error(f"Audio analysis failed: {str(e)}")
-            curr_step += 1
-
-        # ============================================================== #
-        #  Step 13: Video Frame Analysis (if video file)                  #
-        # ============================================================== #
-        if is_video and _HAS_VIDEO:
-            progress(curr_step, steps_total, "Running Video Frame Steganography Analysis...")
-            try:
-                video = VideoAnalyzer(self.filepath, self.output_dir)
-                self.results["video_analysis"] = video.analyze()
-
-                video_res = self.results["video_analysis"]
-                n_frames = video_res.get("frames_extracted", 0)
-                if n_frames > 0:
-                    self.increment_findings("info")
-                    finding("info", "Video Frames Extracted",
-                        f"{n_frames} frame(s) extracted and analyzed")
-                # Flags
-                for f in video_res.get("flags_found", []):
-                    self.increment_findings("critical")
-                    finding("critical", "CTF Flag Found in Video", f)
-                # Inter-frame stego
-                inter = video_res.get("inter_frame_stego", {})
-                if isinstance(inter, dict) and inter.get("suspicious"):
-                    self.increment_findings("high")
-                    finding("high", "Inter-Frame Stego Detected",
-                        inter.get("technique", "Unknown technique"))
-                # Frame LSB
-                for lsb_f in video_res.get("lsb_frame_analysis", []):
-                    if isinstance(lsb_f, dict) and lsb_f.get("readable_text"):
-                        self.increment_findings("high")
-                        finding("high", f"Frame {lsb_f.get('frame_index', '?')} LSB Payload",
-                            lsb_f["readable_text"][:80])
-            except Exception as e:
-                self.results["video_analysis"] = {"error": str(e)}
-                error(f"Video analysis failed: {str(e)}")
-            curr_step += 1
-
-        # ============================================================== #
-        #  Step 14: Nuclear Scan (if nuclear mode)                        #
-        # ============================================================== #
-        if self._is_nuclear():
-            progress(curr_step, steps_total, "Running Nuclear Analysis (XOR brute-force, deep extraction)...")
-            try:
-                nuclear_results: Dict[str, Any] = {}
-
-                # XOR brute-force on trailer/appended data
-                hex_res = self.results.get("hex_analysis", {})
-                trailer_data = b""
-                if isinstance(hex_res, dict):
-                    trailer_hex = hex_res.get("trailer_data", {})
-                    if isinstance(trailer_hex, dict) and trailer_hex.get("data_hex"):
-                        try:
-                            trailer_data = bytes.fromhex(trailer_hex["data_hex"])
-                        except Exception:
-                            pass
-
-                if trailer_data and len(trailer_data) >= 4:
-                    runner = ExternalToolsRunner(self.filepath, self.output_dir)
-                    xor_results = runner.xor_bruteforce(trailer_data)
-                    nuclear_results["xor_bruteforce"] = xor_results
-                    for xr in xor_results:
-                        if xr.get("is_flag"):
-                            self.increment_findings("critical")
-                            finding("critical", f"XOR Key {xr['key_hex']} Reveals Flag",
-                                xr["decoded_text"][:80])
-                        elif xr.get("confidence", 0) > 80:
-                            self.increment_findings("high")
-                            finding("high", f"XOR Key {xr['key_hex']} Reveals Text",
-                                xr["decoded_text"][:80])
-                else:
-                    nuclear_results["xor_bruteforce"] = []
-
-                # Smart passwords generated
-                runner2 = ExternalToolsRunner(self.filepath, self.output_dir)
-                smart_pws = runner2.generate_smart_passwords(self.results)
-                nuclear_results["smart_passwords_generated"] = len(smart_pws)
-                nuclear_results["smart_passwords_sample"] = smart_pws[:10]
-                if smart_pws:
-                    self.increment_findings("info")
-                    finding("info", "Smart Passwords Generated",
-                        f"{len(smart_pws)} context-aware passwords from filename/metadata")
-
-                self.results["nuclear_analysis"] = nuclear_results
-            except Exception as e:
-                self.results["nuclear_analysis"] = {"error": str(e)}
-                error(f"Nuclear analysis failed: {str(e)}")
-            curr_step += 1
-
-        # ============================================================== #
-        #  End: Print metrics                                             #
-        # ============================================================== #
         self.scan_duration = time.time() - self.start_time
+        self.results["findings"] = self.findings
+        self.results["flags_summary"] = [{"flag": f, "sources": s} for f, s in self.flags.items()]
+        self.results["scan_info"] = {
+            "version": __version__,
+            "mode": self.mode,
+            "duration_seconds": round(self.scan_duration, 2),
+            "findings_count": dict(self.findings_count),
+            "file_kind": "image" if is_image else ("audio" if is_audio else ("video" if is_video else "other")),
+        }
         print("-" * 75)
-        success(f"A-to-Z Scan Complete in {self.scan_duration:.2f} seconds!")
+        success(f"Scan complete in {self.scan_duration:.2f} seconds")
         self._print_summary()
-
         return self.results
+
+    # ------------------------------------------------------------------ #
+    #  Steps                                                              #
+    # ------------------------------------------------------------------ #
+
+    def _step_file(self) -> None:
+        fa_res = FileAnalyzer(self.filepath).analyze()
+        self.results["file_analysis"] = fa_res
+
+        ext_mis = fa_res.get("extension_mismatch", {})
+        if ext_mis.get("mismatch"):
+            self.add_finding("high", "Extension Mismatch",
+                             f"Magic bytes say {ext_mis.get('detected_type')} but extension is {ext_mis.get('extension')}")
+        trailer = fa_res.get("trailer_analysis", fa_res.get("trailer", {}))
+        if trailer.get("has_appended_data"):
+            self.add_finding("high", "Appended Data After End of File",
+                             f"{trailer.get('appended_bytes_count', '?')} bytes after the image's logical end")
+        ent = fa_res.get("entropy", {})
+        desc = self._detected_type()
+        if isinstance(ent, dict) and ent.get("entropy", 0) > 7.9 and not any(t in desc for t in _COMPRESSED_TYPES):
+            self.add_finding("medium", "High Shannon Entropy",
+                             f"Entropy {ent['entropy']:.4f} in an uncompressed format — possible encrypted payload")
+        dual = fa_res.get("dual_headers", {})
+        if isinstance(dual, dict) and dual.get("found"):
+            parts = [f"{d['signature']} at {d['offsets'][:3]}" for d in dual.get("details", [])]
+            self.add_finding("high", "Second File Header Inside File", "; ".join(parts))
+        poly = fa_res.get("polyglot", {})
+        if isinstance(poly, dict) and poly.get("is_polyglot"):
+            self.add_finding("critical", "Polyglot File",
+                             f"Valid as: {', '.join(poly.get('matched_formats', []))}")
+        anom = fa_res.get("entropy_anomalies", {})
+        if isinstance(anom, dict) and anom.get("anomalies_found") and len(anom.get("zones", [])) <= 20:
+            zones = anom.get("zones", [])
+            self.add_finding("low", "Entropy Anomaly Zones",
+                             f"{len(zones)} block(s) with unusually high entropy, first at offset "
+                             f"{zones[0]['offset_start'] if zones else '?'}")
+
+    def _step_metadata(self) -> None:
+        ma_res = MetadataAnalyzer(self.filepath, self.output_dir).analyze()
+        self.results["metadata_analysis"] = ma_res
+
+        gps_info = ma_res.get("gps") or ma_res.get("exif_analysis", {}).get("gps", {})
+        if isinstance(gps_info, dict) and "latitude" in gps_info:
+            self.add_finding("medium", "GPS Location Found",
+                             f"Coordinates: {gps_info['latitude']}, {gps_info.get('longitude')}")
+        anomalies = ma_res.get("anomalies", ma_res.get("suspicious_metadata", {}))
+        if isinstance(anomalies, dict):
+            for w in (anomalies.get("warnings") or [])[:5]:
+                self.add_finding("medium", "Suspicious Metadata", str(w))
+        thumb = ma_res.get("thumbnail", {})
+        if isinstance(thumb, dict) and thumb.get("mismatch"):
+            self.add_finding("high", "Thumbnail Differs From Image",
+                             "Embedded thumbnail does not match the main image — possible tampering")
+        meta_text = " ".join(str(ma_res.get(k, "")) for k in ("exif", "comments", "xmp", "iptc"))
+        self.add_flags(find_flags(meta_text), "metadata")
+
+    def _step_strings(self) -> None:
+        sa_res = StringAnalyzer(self.filepath).analyze()
+        self.results["strings_analysis"] = sa_res
+        self.add_flags(sa_res.get("flags_found"), "strings")
+        for b in (sa_res.get("base64_strings") or [])[:5]:
+            self.add_finding("medium", "Base64 String Decoded",
+                             f"'{b.get('encoded', '')[:60]}' → '{b.get('decoded', '')[:60]}'")
+        for u in (sa_res.get("urls_found") or [])[:3]:
+            self.add_finding("low", "URL Found", str(u))
+
+    def _step_hex(self) -> None:
+        # Embedded signatures are reported (and carved) by the embedded step.
+        self.results["hex_analysis"] = HexAnalyzer(self.filepath).analyze()
+
+    def _step_format(self) -> None:
+        img_type = self._detect_image_type()
+        if img_type == "png":
+            self._format_png()
+        elif img_type == "jpeg":
+            self._format_jpeg()
+        elif img_type == "gif":
+            self._format_gif()
+        else:
+            self.results["format_specific"] = {"status": f"No specific analyzer for format: {img_type}"}
+
+    def _format_png(self) -> None:
+        pa_res = PNGAnalyzer(self.filepath, self.output_dir).analyze()
+        self.results["format_specific"] = pa_res
+        for err in (pa_res.get("crc_errors") or [])[:5]:
+            self.add_finding("high", "PNG Chunk CRC Mismatch",
+                             f"Chunk {err.get('type', '?')} at offset {err.get('offset', '?')} has a corrupted CRC")
+        dim_bf = pa_res.get("dimension_brute_force", {})
+        if str(dim_bf.get("status", "")).startswith("DIMENSIONS RECOVERED"):
+            detail = f"Header says {dim_bf.get('original_dimensions')}, CRC matches {dim_bf.get('correct_dimensions')}"
+            if dim_bf.get("fixed_file"):
+                detail += f" → fixed copy: {dim_bf['fixed_file']}"
+            self.add_finding("critical", "PNG Dimensions Tampered", detail)
+        for chunk in (pa_res.get("non_standard_chunks") or [])[:3]:
+            self.add_finding("medium", "Non-Standard PNG Chunk",
+                             f"Chunk type {chunk.get('type', '?')} ({chunk.get('size', '?')} bytes)")
+        for tc in (pa_res.get("metadata_texts") or [])[:5]:
+            if tc.get("error"):
+                continue
+            self.add_finding("info", "PNG Text Chunk", f"{tc.get('keyword', '?')}: {str(tc.get('value', ''))[:80]}")
+            self.add_flags(find_flags(str(tc.get("value", ""))), f"PNG {tc.get('chunk', 'text')} chunk")
+
+    def _format_jpeg(self) -> None:
+        ja_res = JPEGAnalyzer(self.filepath, self.output_dir).analyze()
+        self.results["format_specific"] = ja_res
+        for c in (ja_res.get("comments") or [])[:5]:
+            self.add_finding("medium", "JPEG Comment Found", str(c)[:100])
+            self.add_flags(find_flags(str(c)), "JPEG comment")
+        if not _HAS_DCT:
+            return
+        try:
+            dct_res = DCTAnalyzer(self.filepath, self.output_dir).analyze()
+        except Exception as exc:
+            self.results["dct_analysis"] = {"error": str(exc)}
+            return
+        self.results["dct_analysis"] = dct_res
+        jsteg = dct_res.get("jsteg_detection", {})
+        if jsteg.get("detected"):
+            self.add_finding("high", "JSteg-style DCT Embedding Likely",
+                             f"Chi-square p-value={jsteg.get('p_value', '?')} on AC coefficient pairs")
+        f5 = dct_res.get("f5_detection", {})
+        if f5.get("detected"):
+            self.add_finding("high", "F5-style DCT Embedding Likely",
+                             f"Calibrated shrinkage estimate β={f5.get('beta_estimate', '?')}")
+        og = dct_res.get("outguess_detection", {})
+        if og.get("detected"):
+            self.add_finding("medium", "OutGuess-style Histogram Pattern",
+                             f"Histogram discontinuity {og.get('histogram_discontinuity', '?')}")
+
+    def _format_gif(self) -> None:
+        ga_res = GIFAnalyzer(self.filepath, self.output_dir).analyze()
+        self.results["format_specific"] = ga_res
+        td = ga_res.get("timing_data") or {}
+        if isinstance(td, dict) and td.get("suspicious"):
+            self.add_finding("high", "GIF Frame Timing Anomaly", "Frame delays may encode hidden data")
+        for c in (ga_res.get("comments") or [])[:3]:
+            self.add_finding("medium", "GIF Comment Found", str(c)[:100])
+            self.add_flags(find_flags(str(c)), "GIF comment")
+        if ga_res.get("frame_count", 0) > 1:
+            self.add_finding("info", "Animated GIF", f"{ga_res['frame_count']} frames")
+        pal = ga_res.get("palette_analysis", {})
+        if isinstance(pal, dict) and pal.get("suspicious"):
+            self.add_finding("high", "GIF Palette Anomaly",
+                             f"{len(pal.get('exact_duplicates', []))} exact + {len(pal.get('near_duplicates', []))} "
+                             "near-duplicate colours — possible palette stego")
+        pal_ord = ga_res.get("palette_ordering", {})
+        if isinstance(pal_ord, dict) and pal_ord.get("shuffled_indicator"):
+            self.add_finding("medium", "GIF Palette Shuffled",
+                             f"Unnatural palette order (avg distance={pal_ord.get('avg_consecutive_distance', '?')})")
+
+    def _step_lsb(self) -> None:
+        lsb_res = LSBAnalyzer(self.filepath, self.output_dir).analyze()
+        self.results["lsb_analysis"] = lsb_res
+        extractions = [e for e in lsb_res.get("successful_extractions", []) if isinstance(e, dict) and not e.get("error")]
+        for e in extractions:
+            self.add_flags(e.get("flags"), f"LSB {e.get('channel_key', '?')}")
+        for ef in lsb_res.get("embedded_files", []):
+            detail = f"{ef.get('type')} ({ef.get('size')} bytes) in {ef.get('channel_key')}"
+            if ef.get("saved_path"):
+                detail += f" → {ef['saved_path']}"
+            self.add_finding("critical", "File Hidden in LSB", detail)
+            archive = ef.get("archive") or {}
+            self.add_flags(archive.get("flags_found"), f"archive in LSB {ef.get('channel_key')}")
+        readable = [e for e in extractions if e.get("readable") and not e.get("flags") and not e.get("embedded_file")]
+        for e in readable[:5]:
+            self.add_finding("high", "Readable Text in LSB",
+                             f"{e.get('channel_key', '?')} ({e.get('payload_source')}): {e.get('text_preview', '')[:100]}")
+
+    def _step_pixel(self) -> None:
+        pix_res = PixelAnalyzer(self.filepath).analyze()
+        self.results["pixel_analysis"] = pix_res
+
+        def best(test: str) -> Optional[float]:
+            chans = pix_res.get(test, {}).get("channels", {})
+            vals = [v.get("estimated_message_length") for v in chans.values()
+                    if isinstance(v, dict) and v.get("estimated_message_length") is not None]
+            return max(vals) if vals else None
+
+        chi_ch = [name for name, v in pix_res.get("chi_square", {}).get("channels", {}).items()
+                  if isinstance(v, dict) and v.get("verdict") == "likely_stego"]
+        parts = []
+        for label, key in (("RS", "rs_analysis"), ("SPA", "sample_pairs"), ("WS", "weighted_stego")):
+            val = best(key)
+            if val is not None:
+                parts.append(f"{label} ≈ {val * 100:.0f}%")
+        if chi_ch:
+            parts.append(f"chi-square positive in {', '.join(chi_ch)}")
+        summary = "Estimated LSB payload: " + ", ".join(parts) if parts else ""
+
+        overall = pix_res.get("overall_verdict")
+        if overall == "not_applicable":
+            return  # reason is kept in results["pixel_analysis"]["applicability_note"]
+        if overall == "likely_stego":
+            self.add_finding("high", "Statistical LSB Embedding Detected",
+                             f"{pix_res.get('stego_signals')}/{pix_res.get('total_tests')} detectors agree. {summary}")
+        elif overall == "inconclusive":
+            self.add_finding("low", "Weak Statistical LSB Signal",
+                             f"{pix_res.get('stego_signals')} detector(s) above threshold, not confirmed by "
+                             f"the payload estimators. {summary}")
+        sliding = pix_res.get("sliding_chi_square", {})
+        if isinstance(sliding, dict) and sliding.get("embedding_cutoff_detected"):
+            self.add_finding("medium", "Embedding Cutoff Detected",
+                             f"Sequential payload likely ends near pixel {sliding.get('estimated_cutoff_pixel', '?')}")
+
+    def _step_visual(self) -> None:
+        self.results["visual_analysis"] = VisualAnalyzer(self.filepath, self.output_dir).analyze()
+
+    def _step_embedded(self) -> None:
+        ea = EmbeddedAnalyzer(self.filepath, self.output_dir,
+                              extract_archives=bool(cfg("output.extract_archives", True)),
+                              max_extract_mb=int(cfg("output.max_archive_extract_mb", 50) or 50))
+        ea_res = ea.analyze()
+        self.results["embedded_analysis"] = ea_res
+        for ex in (ea_res.get("extracted_files") or [])[:10]:
+            detail = f"{ex.get('name', '?')} at offset {ex.get('offset')} ({ex.get('size_bytes', '?')} bytes)"
+            if ex.get("saved_path"):
+                detail += f" → {ex['saved_path']}"
+            archive = ex.get("archive") or {}
+            if archive.get("members"):
+                names = ", ".join(m.get("name", "?") for m in archive["members"][:5])
+                detail += f"\nContents: {names}"
+                if archive.get("encrypted"):
+                    pw = archive.get("password")
+                    detail += f"\nEncrypted — password {'found: ' + repr(pw) if pw is not None else 'not found (try john/fcrackzip)'}"
+            self.add_finding("critical", "Embedded File Carved", detail)
+            self.add_flags(ex.get("flags_found"), f"carved {ex.get('name', 'file')} @ {ex.get('offset')}")
+
+    def _step_encoding(self) -> None:
+        texts: List[str] = []
+        sa_res = self.results.get("strings_analysis", {})
+        if isinstance(sa_res, dict):
+            texts.extend(sa_res.get("strings_sample", [])[:300])
+        ha_res = self.results.get("hex_analysis", {})
+        if isinstance(ha_res, dict):
+            appended = (ha_res.get("appended_data") or {}).get("preview_text", "")
+            if appended:
+                texts.append(appended)
+        ma_res = self.results.get("metadata_analysis", {})
+        if isinstance(ma_res, dict) and isinstance(ma_res.get("comments"), dict):
+            texts.extend(str(v) for v in ma_res["comments"].values())
+        fs = self.results.get("format_specific", {})
+        if isinstance(fs, dict):
+            texts.extend(str(c) for c in fs.get("comments", []) or [])
+            texts.extend(str(t.get("value", "")) for t in fs.get("metadata_texts", []) or [] if isinstance(t, dict))
+
+        texts = [t for t in dict.fromkeys(texts) if t and len(t.strip()) >= 4]
+        if not texts:
+            self.results["encoding_detection"] = {"status": "No text data to analyze"}
+            return
+        # Each string is decoded on its own; decoding one big blob mixes unrelated data.
+        enc_res = EncodingDetector(text="\n".join(texts)).analyze(extracted_strings=texts)
+        self.results["encoding_detection"] = enc_res
+        self.add_flags(enc_res.get("flags_found"), "encoding decode")
+
+        # Only surface decodings that read like language; short Base85/Base64
+        # "decodes" of random strings are noise.
+        from .encoding_detector import _english_word_score
+        known_flags = set(self.flags)
+        shown = 0
+        for dr in enc_res.get("decoded_results") or []:
+            if shown >= 5:
+                break
+            decoded = str(dr.get("decoded_data", ""))
+            kind = str(dr.get("encoding_type", "")).lower()
+            if kind.startswith(("caesar", "rot", "atbash", "reversed")):
+                continue  # these always "decode"; flags from them are handled above
+            if len(decoded.strip()) < 8 or any(f in decoded for f in known_flags):
+                continue
+            printable = sum(1 for c in decoded if c.isprintable() or c in "\n\t") / max(len(decoded), 1)
+            if printable < 0.95 or _english_word_score(decoded) < 0.4:
+                continue
+            shown += 1
+            self.add_finding("medium", f"Encoded Text Decoded: {dr.get('encoding_type', '?')}",
+                             f"'{str(dr.get('original_data', ''))[:40]}' → '{decoded[:80]}'")
+
+    def _step_external(self) -> None:
+        runner = ExternalToolsRunner(self.filepath, self.output_dir, self.wordlist,
+                                     scan_results=self.results, mode=self.mode)
+        ext_res = runner.analyze()
+        self.results["external_tools"] = ext_res
+        ran = ext_res.get("tools_ran", [])
+        if not ran:
+            info("No external tools available (see --tools); continuing with built-in analysis")
+        for t_name, t_val in (ext_res.get("tool_results") or {}).items():
+            if not isinstance(t_val, dict) or t_val.get("status") != "success":
+                continue
+            hits = t_val.get("hits", [])
+            self.add_flags(t_val.get("flags_found"), t_name)
+            if t_name == "strings":
+                continue  # its only "hits" are flags, already reported above
+            sev = "critical" if t_name in _EXTRACTION_TOOLS else ("high" if t_name in ("binwalk", "zsteg") else "medium")
+            self.add_finding(sev, f"{t_name} found something", "\n".join(str(h) for h in hits[:3]))
+            # Search recovered files for flags
+            paths = list(t_val.get("extracted_files") or [])
+            for key in ("extracted_file", "output_file"):
+                if t_val.get(key):
+                    paths.append(t_val[key])
+            for p in paths[:10]:
+                try:
+                    with open(p, "rb") as fh:
+                        self.add_flags(find_flags(fh.read(1024 * 1024)), f"{t_name} output")
+                except OSError:
+                    pass
+
+    def _step_audio(self) -> None:
+        audio_res = AudioAnalyzer(self.filepath, self.output_dir).analyze()
+        self.results["audio_analysis"] = audio_res
+        spec_files = audio_res.get("spectrogram_files", [])
+        if spec_files:
+            self.add_finding("info", "Spectrogram Generated",
+                             f"{len(spec_files)} image(s) saved — look for text drawn in the spectrum")
+        self.add_flags(audio_res.get("flags_found"), "audio bytes")
+        if audio_res.get("dtmf_decoded"):
+            self.add_finding("high", "DTMF Tones Decoded", audio_res["dtmf_decoded"])
+        if audio_res.get("morse_decoded"):
+            self.add_finding("high", "Morse Code Decoded", audio_res["morse_decoded"])
+            self.add_flags(find_flags(audio_res["morse_decoded"]), "audio Morse")
+        lsb_audio = audio_res.get("lsb_extraction", {})
+        if isinstance(lsb_audio, dict):
+            self.add_flags(lsb_audio.get("flags"), "audio LSB")
+            if lsb_audio.get("readable_text") and not lsb_audio.get("flags"):
+                self.add_finding("high", "Readable Text in Audio LSB", lsb_audio["readable_text"][:80])
+
+    def _step_video(self) -> None:
+        video_res = VideoAnalyzer(self.filepath, self.output_dir).analyze()
+        self.results["video_analysis"] = video_res
+        n_frames = video_res.get("frames_extracted", 0)
+        if n_frames > 0:
+            self.add_finding("info", "Video Frames Extracted", f"{n_frames} frame(s) extracted and analyzed")
+        self.add_flags(video_res.get("flags_found"), "video bytes")
+        inter = video_res.get("inter_frame_stego", {})
+        if isinstance(inter, dict) and inter.get("suspicious"):
+            self.add_finding("high", "Inter-Frame Stego Detected", inter.get("technique", "Unknown technique"))
+        for lsb_f in video_res.get("lsb_frame_analysis", []):
+            if not isinstance(lsb_f, dict):
+                continue
+            self.add_flags(lsb_f.get("flags"), f"frame {lsb_f.get('frame_index', '?')} LSB")
+            if lsb_f.get("readable_text") and not lsb_f.get("flags"):
+                self.add_finding("high", f"Readable Text in Frame {lsb_f.get('frame_index', '?')} LSB",
+                                 lsb_f["readable_text"][:80])
+
+    def _step_nuclear(self) -> None:
+        nuclear: Dict[str, Any] = {"xor_bruteforce": []}
+        appended = (self.results.get("hex_analysis", {}) or {}).get("appended_data", {}) or {}
+        data = b""
+        if appended.get("offset") is not None:
+            try:
+                with open(self.filepath, "rb") as fh:
+                    fh.seek(int(appended["offset"]))
+                    data = fh.read(64 * 1024)
+            except OSError:
+                data = b""
+        runner = ExternalToolsRunner(self.filepath, self.output_dir, self.wordlist,
+                                     scan_results=self.results, mode=self.mode)
+        if data and cfg("nuclear.xor_bruteforce", True):
+            xor_results = runner.xor_bruteforce(data)
+            nuclear["xor_bruteforce"] = xor_results
+            nuclear["xor_input"] = f"{len(data)} bytes appended after end of file"
+            shown = 0
+            for xr in xor_results:
+                if xr.get("flags"):
+                    self.add_flags(xr["flags"], f"XOR key {xr['key_hex']} on appended data")
+                elif xr.get("english_score", 0) >= 0.5 and shown < 3:
+                    shown += 1
+                    self.add_finding("high", f"XOR Key {xr['key_hex']} Reveals Text", xr["decoded_text"][:80])
+        smart = runner.generate_smart_passwords(self.results)
+        nuclear["smart_passwords_generated"] = len(smart)
+        nuclear["smart_passwords_sample"] = smart[:10]
+        nuclear["password_candidates"] = len(runner.password_candidates())
+        self.results["nuclear_analysis"] = nuclear
+        if smart:
+            self.add_finding("info", "Smart Passwords Generated",
+                             f"{len(smart)} passwords derived from filename/metadata (used by steghide/outguess/openstego)")
+
+    # ------------------------------------------------------------------ #
 
     def _print_summary(self) -> None:
         """Print a colored summary of all findings."""
@@ -811,4 +669,9 @@ class StegXtractScanner:
         print(f"   TOTAL    : {total}")
         print(f"   MODE     : {self.mode.upper()}")
         print(f"   DURATION : {self.scan_duration:.2f}s")
+        if self.flags:
+            print(f"{'─' * 40}")
+            print(f"   🚩 FLAGS ({len(self.flags)}):")
+            for f, sources in self.flags.items():
+                print(f"      {f}   [{', '.join(sources[:3])}]")
         print("-" * 75)
